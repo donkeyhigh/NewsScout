@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Scout</string>
+    <string name="channel_instant_name">Instant Updates</string>
+    <string name="channel_instant_desc">High-priority notifications for confirmed watcher updates</string>
+    <string name="channel_digest_name">Daily Digest</string>
+    <string name="channel_digest_desc">Bundled updates delivered after quiet hours or at your scheduled digest time</string>
+</resources>

@@ -1,0 +1,34 @@
+# Scout — Custom AI Notifier (Android .apk)
+
+## Project Rules & Stack
+- **Language:** 100% English for all UI copy, prompts, code, comments, and docs (translate all Norwegian text from `design_refs/`).
+- **Platform & UI:** Native Android (Kotlin, Jetpack Compose, Material 3 Dark Mode, deep slate `#0B1117`/`#121A24` + cyan `#22D3EE` accents).
+- **Persistence & Background:** Room (SQLite), DataStore/EncryptedSharedPreferences (API key, global pause, quiet hours, digest time, token counter), WorkManager (`PeriodicWorkRequest`, `NetworkType.CONNECTED`), Android `NotificationChannel` (High priority + Digest).
+- **Core Philosophy:** Set-and-forget, silence by default (notify ONLY on genuine updates), minimal API cost (`gemini-2.5-flash` / `gemini-2.5-flash-lite`).
+- **APK Signing & Seamless Updates:** Always keep `scout-signing.jks` and `keystore.properties` (both gitignored) in the project root, increment `versionCode` by +1 on every new APK build, and publish new builds to GitHub Releases (`donkeyhigh/NewsScout`) with `[build:<versionCode>]` in the release notes so the in-app updater (`AppUpdateManager`) detects, downloads, and installs updates in one tap.
+
+## Reference Assets (`design_refs/`)
+- `icon_lighthouse.jpg`: App icon & brand logo ("Search Lighthouse" #9 Editorial Beam) -> Adaptive Icon (`foreground`, `background`, `monochrome`).
+- `ui_updates_findings.jpg` & `ui_overview_feed.jpg`: Findings inbox cards (cyan highlight border, source badge, Open Source, Archive, "Not this" / "Too early" feedback) + bottom Spotlight chat bar.
+- `ui_active_watches.jpg`: Active Watchers list (status badge, clean summary, last checked, interval, active toggle, delete, quick filter chips).
+- `ui_details_settings.jpg`: Watcher Detail screen (Confirmed-only toggle, One-shot toggle, Frequency selector, Criteria/Sources, Match/Check log, Conversation transcript, bottom command bar + Check Now).
+
+## Data Schema (Room)
+1. **Watcher:** `id`, `title`, `summary`, `searchType` (`news`|`marketplace`), `targetUrl`, `checkFrequencyHours`, `criteria`, `noiseThreshold` (`confirmed_only`|`all_relevant`), `mode` (`one_shot`|`continuous`), `isActive`, `createdAt`, `lastCheckedAt`, `lastMatchAt`, `lastError`, `staleMonthsThreshold`, `conversationJson`.
+2. **Alert:** `id`, `watcherId`, `title`, `summary`, `sourceUrl`, `sourceName`, `confidence`, `createdAt`, `isRead`, `isArchived`, `feedbackTag` (`not_this`|`too_early`|null), `isPendingDigest`.
+3. **SeenItem:** `id`, `watcherId`, `itemHashOrId`, `title`, `url`, `negativeFeedback`, `seenAt` (pass last 5–10 + dismissed feedback into check prompts).
+4. **CheckLog:** `id`, `watcherId`, `checkedAt`, `hadUpdate`, `note`, `error`, `tokensUsed`.
+
+## Gemini API Contracts
+- `chatTurn(messages)`: Optional multi-turn refinement before saving; user can tap **Save / Done** anytime.
+- `compileWatcherFromConversation(messages)`: Strips fluff -> outputs JSON (`title`, `summary`, `search_type`, `target_url`, `check_frequency_hours`, `criteria`, `noise_threshold`, `mode`).
+- `checkWatcher(watcher, seenItems, negativeFeedback)`:
+  - `news`: Gemini REST API with Google Search grounding (`google_search` tool) relative to `lastCheckedAt`.
+  - `marketplace`: Fetch target URL HTML, extract unseen listing IDs/titles/prices, evaluate new items via Gemini.
+  - Enforced JSON output: `{"has_update": true, "title": "...", "summary": "...", "url": "...", "confidence": "high"}`.
+
+## Split & Progress Status
+- **Done (`Scout 0 - Handover & Design Spec`):** Architecture, DB schema, Gemini contracts, and all 5 visual/icon assets saved to `design_refs/`.
+- **Done (`Scout 1 - Core, DB & Gemini Worker` / `SESSION_CORE.md`):** Android Gradle scaffold (`com.scout.notifier`), Room DB + DAOs + `ScoutRepository`, encrypted `SettingsStore`, `MarketplaceExtractor` + `GeminiClient` (chat, compile, Search grounding, 0-token unseen marketplace check), `NotificationHelper`, `WatcherCheckEngine`, `WatcherCheckWorker`, `DigestWorker`, `WorkScheduler`, and `BootReceiver`.
+- **Done (`Scout 2 - Compose UI, Icon & APK` / `SESSION_UI.md`):** Material 3 Dark UI (`#0B1117`/`#121A24` + `#22D3EE`), Adaptive Launcher Icon (`foreground`, `background`, `monochrome`) + brand badge from `icon_lighthouse.jpg`, Home feed (`Updates & Findings` + `Active Watches`), multi-turn `SpotlightDock` with instant `Save Watch`, `WatcherDetailScreen`, `SettingsScreen`, unit tests, and signed R8-minified `.apk` (`Scout-v1.0.0.apk`).
+- **Done (`Scout 3 - Live Model Failover, Free-Tier Search & In-App GitHub Updater`):** Live `/v1beta/models` catalog + quota failover (`GeminiModelCatalog`), free-tier RSS/DuckDuckGo fallback (`WebSearchRetriever`), and one-tap GitHub Releases APK updater (`AppUpdateManager` + `FileProvider` + `HomeScreen` banner & `SettingsScreen` card) published to `https://github.com/donkeyhigh/NewsScout/releases` (`Scout-v1.3.0.apk`, `versionCode = 6`).

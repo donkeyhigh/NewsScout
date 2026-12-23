@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Editorial search beam cone -->
+    <path
+        android:fillAlpha="0.32"
+        android:fillColor="#FFFFFF"
+        android:pathData="M46,41L86,25V58L46,46Z" />
+    <!-- Editorial headline & column lines inside beam -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,38.5L63,35.2V38.2L54,41.2ZM54,42.5L63,39.8V41.5L54,44ZM66,34L77,29.8V33.6L66,37.5ZM66,39.2L77,35.5V37.4L66,41ZM66,42.5L77,39.2V41L66,44.2Z" />
+    <!-- Sparkle star on top right of beam -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M78,25L79.3,28.2L82.5,29.5L79.3,30.8L78,34L76.7,30.8L73.5,29.5L76.7,28.2Z" />
+    <!-- Lighthouse spire & dome -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M39.5,27L40.5,31.5C43.2,32.2 45,34 45.8,36H33.2C34,34 35.8,32.2 38.5,31.5L39.5,27Z" />
+    <!-- Lantern room & gallery -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34.5,37.2H44.5V44H34.5ZM31.5,44.8H47.5V47.2L45.5,49.5H33.5L31.5,47.2Z" />
+    <!-- Lighthouse tower body with doorway cutout -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M33.8,50.8H45.2L48.2,75H41.5V68.5L39.5,67L37.5,68.5V75H30.8L33.8,50.8Z" />
+    <!-- Rocky headland base -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,78.5L30.5,75.8H49.5L55,77.8L60,82H24Z" />
+</vector>

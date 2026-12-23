@@ -1,0 +1,237 @@
+package com.scout.notifier
+
+import com.scout.notifier.data.gemini.GeminiModelCatalog
+import com.scout.notifier.data.gemini.MarketplaceExtractor
+import com.scout.notifier.data.gemini.WebSearchRetriever
+import com.scout.notifier.data.prefs.AppSettings
+import com.scout.notifier.update.AppUpdateManager
+import com.scout.notifier.util.HashUtils
+import org.jsoup.Jsoup
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.LocalTime
+
+class CoreLogicTest {
+
+    @Test
+    fun `normalizeUrl strips tracking parameters and normalizes host`() {
+        val raw = "https://WWW.Example.com/news/item/?utm_source=twitter&id=42&fbclid=abc123"
+        val normalized = HashUtils.normalizeUrl(raw)
+        assertEquals("https://example.com/news/item?id=42", normalized)
+    }
+
+    @Test
+    fun `isWithinQuietHours handles overnight and same-day windows`() {
+        val overnight = AppSettings(
+            quietHoursEnabled = true,
+            quietStartHour = 23,
+            quietStartMinute = 0,
+            quietEndHour = 7,
+            quietEndMinute = 0
+        )
+        assertTrue(overnight.isWithinQuietHours(LocalTime.of(23, 30)))
+        assertTrue(overnight.isWithinQuietHours(LocalTime.of(3, 15)))
+        assertFalse(overnight.isWithinQuietHours(LocalTime.of(7, 0)))
+        assertFalse(overnight.isWithinQuietHours(LocalTime.of(14, 0)))
+
+        val daytime = AppSettings(
+            quietHoursEnabled = true,
+            quietStartHour = 9,
+            quietStartMinute = 0,
+            quietEndHour = 17,
+            quietEndMinute = 0
+        )
+        assertTrue(daytime.isWithinQuietHours(LocalTime.of(12, 0)))
+        assertFalse(daytime.isWithinQuietHours(LocalTime.of(20, 0)))
+    }
+
+    @Test
+    fun `marketplace extractor parses structured article cards and prices`() {
+        val sampleHtml = """
+            <html>
+              <head><title>Marketplace Search</title></head>
+              <body>
+                <article class="ad-card">
+                  <h2><a href="https://market.example.com/ad/998877">MacBook Pro M3 Max 36GB</a></h2>
+                  <div class="price">24 500 kr</div>
+                  <p>Mint condition with box and receipt</p>
+                </article>
+                <article class="ad-card">
+                  <h2><a href="https://market.example.com/ad/112233">MacBook Air M1</a></h2>
+                  <div class="price">6 900 kr</div>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val extractor = MarketplaceExtractor()
+        val doc = Jsoup.parse(sampleHtml, "https://market.example.com/search")
+        val listings = extractor.extractListingsFromDocument(doc, "https://market.example.com/search")
+
+        assertEquals(2, listings.size)
+        assertEquals("MacBook Pro M3 Max 36GB", listings[0].title)
+        assertNotNull(listings[0].price)
+        assertTrue(listings[0].price!!.contains("24 500"))
+        assertEquals("https://market.example.com/ad/998877", listings[0].url)
+    }
+
+    @Test
+    fun `GeminiModelCatalog filters non-text models and ranks modern flash-lite above legacy`() {
+        val sampleJson = """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-2.5-flash",
+                  "displayName": "Gemini 2.5 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/text-embedding-004",
+                  "displayName": "Text Embedding 004",
+                  "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                  "name": "models/gemini-3.5-flash-tts",
+                  "displayName": "Gemini TTS",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-3.8-flash",
+                  "displayName": "Gemini 3.8 Flash",
+                  "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                  "name": "models/gemini-3.5-flash-lite",
+                  "displayName": "Gemini 3.5 Flash-Lite",
+                  "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                  "name": "models/gemini-3.5-pro",
+                  "displayName": "Gemini 3.5 Pro",
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val ranked = GeminiModelCatalog.parseAndRankModelsResponse(sampleJson)
+        val ids = ranked.map { it.id }
+
+        assertFalse(ids.contains("text-embedding-004"))
+        assertFalse(ids.contains("gemini-3.5-flash-tts"))
+        assertEquals("gemini-3.5-flash-lite", ids.first())
+        assertTrue(ids.indexOf("gemini-3.8-flash") < ids.indexOf("gemini-3.5-pro"))
+        assertTrue(ids.indexOf("gemini-3.5-pro") < ids.indexOf("gemini-2.5-flash"))
+        assertTrue(GeminiModelCatalog.isRetiredLegacyModel("models/gemini-2.5-flash"))
+        assertFalse(GeminiModelCatalog.isRetiredLegacyModel("gemini-3.5-flash-lite"))
+    }
+
+    @Test
+    fun `WebSearchRetriever parses RSS items and unwraps DuckDuckGo results`() {
+        val retriever = WebSearchRetriever()
+        val rssXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <item>
+                  <title>Zelda Ocarina of Time Co-op Mod v2.0 Released - ModNews</title>
+                  <link>https://modnews.example.com/oot-coop-v2</link>
+                  <pubDate>Thu, 18 Dec 2026 08:30:00 GMT</pubDate>
+                  <source url="https://modnews.example.com">ModNews</source>
+                  <description>&lt;p&gt;Full multiplayer co-op release is now available on GitHub.&lt;/p&gt;</description>
+                </item>
+              </channel>
+            </rss>
+        """.trimIndent()
+
+        val rssItems = retriever.parseRssItems(rssXml, "Google News")
+        assertEquals(1, rssItems.size)
+        assertEquals("Zelda Ocarina of Time Co-op Mod v2.0 Released", rssItems[0].title)
+        assertEquals("ModNews", rssItems[0].sourceName)
+        assertEquals("https://modnews.example.com/oot-coop-v2", rssItems[0].url)
+
+        val ddgHtml = """
+            <html><body>
+              <div class="result">
+                <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fgithub.com%2Fexample%2Foot-coop">OoT Co-op GitHub Repo</a>
+                <a class="result__snippet">Official repository and release builds for Ocarina of Time co-op.</a>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        val ddgItems = retriever.parseDuckDuckGoHtml(ddgHtml)
+        assertEquals(1, ddgItems.size)
+        assertEquals("https://github.com/example/oot-coop", ddgItems[0].url)
+    }
+
+    @Test
+    fun `AppUpdateManager parses GitHub release JSON and compares versions accurately`() {
+        val sampleReleaseJson = """
+            {
+              "tag_name": "v1.3.1",
+              "name": "Scout v1.3.1 (Build 7)",
+              "draft": false,
+              "prerelease": false,
+              "html_url": "https://github.com/donkeyhigh/NewsScout/releases/tag/v1.3.1",
+              "published_at": "2026-12-24T00:40:00Z",
+              "body": "- Added one-tap GitHub in-app APK updater\n- [build:7]",
+              "assets": [
+                {
+                  "name": "notes.txt",
+                  "size": 120,
+                  "browser_download_url": "https://github.com/donkeyhigh/NewsScout/releases/download/v1.3.1/notes.txt"
+                },
+                {
+                  "name": "Scout-v1.3.1.apk",
+                  "size": 9437184,
+                  "browser_download_url": "https://github.com/donkeyhigh/NewsScout/releases/download/v1.3.1/Scout-v1.3.1.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = AppUpdateManager.parseLatestReleaseJson(sampleReleaseJson)
+        assertEquals("1.3.1", parsed.versionName)
+        assertEquals(7, parsed.remoteVersionCode)
+        assertEquals("Scout-v1.3.1.apk", parsed.apkFileName)
+        assertEquals(
+            "https://github.com/donkeyhigh/NewsScout/releases/download/v1.3.1/Scout-v1.3.1.apk",
+            parsed.apkDownloadUrl
+        )
+
+        assertTrue(
+            AppUpdateManager.isRemoteReleaseNewer(
+                currentVersionName = "1.3.0",
+                currentVersionCode = 6,
+                release = parsed
+            )
+        )
+        assertFalse(
+            AppUpdateManager.isRemoteReleaseNewer(
+                currentVersionName = "1.3.1",
+                currentVersionCode = 7,
+                release = parsed
+            )
+        )
+        assertFalse(
+            AppUpdateManager.isRemoteReleaseNewer(
+                currentVersionName = "1.4.0",
+                currentVersionCode = 8,
+                release = parsed
+            )
+        )
+
+        // Semver fallback when no explicit build code is present in release metadata
+        val semverOnly = parsed.copy(versionName = "1.10.0", remoteVersionCode = null)
+        assertTrue(
+            AppUpdateManager.isRemoteReleaseNewer(
+                currentVersionName = "1.3.0-debug",
+                currentVersionCode = 6,
+                release = semverOnly
+            )
+        )
+    }
+}
