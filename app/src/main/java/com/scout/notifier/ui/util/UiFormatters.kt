@@ -1,5 +1,7 @@
 package com.scout.notifier.ui.util
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -75,6 +77,15 @@ object UiFormatters {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun copyToClipboard(context: Context, label: String, text: String): Boolean {
+        return runCatching {
+            val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return false
+            manager.setPrimaryClip(ClipData.newPlainText(label, text))
             true
         }.getOrDefault(false)
     }

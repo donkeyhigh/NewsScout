@@ -10,6 +10,7 @@ import com.scout.notifier.data.model.WatcherMode
 import com.scout.notifier.data.prefs.SettingsStore
 import com.scout.notifier.data.repository.ScoutRepository
 import com.scout.notifier.ui.util.UiFormatters
+import com.scout.notifier.widget.ScoutWidgetUpdater
 import com.scout.notifier.worker.WorkScheduler
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.JsonArray
@@ -43,7 +44,7 @@ class ScoutVoiceToolExecutor(
         recentTranscript: List<ChatMessage> = emptyList()
     ): VoiceToolExecutionResult {
         return runCatching {
-            when (name) {
+            val result = when (name) {
                 TOOL_GET_RECENT_FINDINGS -> handleGetRecentFindings(args)
                 TOOL_LIST_WATCHES -> handleListWatches(args)
                 TOOL_CREATE_WATCH -> handleCreateWatch(args, recentTranscript)
@@ -59,6 +60,10 @@ class ScoutVoiceToolExecutor(
                     }
                 )
             }
+            if (name != TOOL_GET_RECENT_FINDINGS && name != TOOL_LIST_WATCHES) {
+                ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+            }
+            result
         }.getOrElse { err ->
             VoiceToolExecutionResult(
                 responseJson = buildJsonObject {

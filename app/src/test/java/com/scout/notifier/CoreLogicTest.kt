@@ -1,9 +1,13 @@
 package com.scout.notifier
 
+import com.scout.notifier.data.db.AlertEntity
+import com.scout.notifier.data.db.AlertWithWatcher
+import com.scout.notifier.data.db.WatcherEntity
 import com.scout.notifier.data.gemini.GeminiModelCatalog
 import com.scout.notifier.data.gemini.MarketplaceExtractor
 import com.scout.notifier.data.gemini.WebSearchRetriever
 import com.scout.notifier.data.prefs.AppSettings
+import com.scout.notifier.rss.ScoutRssManager
 import com.scout.notifier.update.AppUpdateManager
 import com.scout.notifier.util.HashUtils
 import com.scout.notifier.voice.ScoutVoiceSessionManager
@@ -285,5 +289,77 @@ class CoreLogicTest {
         val firstToolObj = declarations[0].jsonObject
         assertNotNull(firstToolObj["parameters"]?.jsonObject?.get("properties"))
         assertEquals(1, ScoutVoiceToolExecutor.buildToolsJsonArray().jsonArray.size)
+    }
+
+    @Test
+    fun `ScoutRssManager builds valid RSS 2_0, OPML 2_0, and commit-less Gist raw URLs`() {
+        val permanentUrl = ScoutRssManager.normalizePermanentGistRawUrl(
+            owner = "",
+            gistId = "abc123def456",
+            fileName = ScoutRssManager.MASTER_FEED_FILENAME,
+            fallbackRawUrl = "https://gist.githubusercontent.com/donkeyhigh/abc123def456/raw/0123456789abcdef0123456789abcdef01234567/scout-ai-findings.xml"
+        )
+        assertEquals(
+            "https://gist.githubusercontent.com/donkeyhigh/abc123def456/raw/scout-ai-findings.xml",
+            permanentUrl
+        )
+
+        val watcher = WatcherEntity(
+            id = 5L,
+            title = "GTA 6 PC & Steam",
+            summary = "Official PC release date announcement",
+            criteria = "Notify me only when Rockstar confirms official PC release date on Steam"
+        )
+        val directRss = ScoutRssManager.buildDirectWatcherRssUrl(watcher)
+        assertTrue(directRss.startsWith("https://news.google.com/rss/search?q="))
+        assertTrue(directRss.contains("GTA"))
+
+        val directXmlWatcher = watcher.copy(targetUrl = "https://blog.example.com/feed.xml")
+        assertEquals(
+            "https://blog.example.com/feed.xml",
+            ScoutRssManager.buildDirectWatcherRssUrl(directXmlWatcher)
+        )
+
+        val sampleAlert = AlertWithWatcher(
+            alert = AlertEntity(
+                id = 42L,
+                watcherId = 5L,
+                title = "Rockstar Announces PC Date <Official & Confirmed>",
+                summary = "Confirmed launch window & system specs.",
+                sourceUrl = "https://rockstargames.com/newswire/pc",
+                sourceName = "Rockstar Newswire",
+                createdAt = 1_766_530_000_000L
+            ),
+            watcherTitle = watcher.title,
+            watcherSearchType = "news"
+        )
+
+        val rssXml = ScoutRssManager.generateRssXml(
+            channelTitle = "Scout — AI Findings",
+            channelDescription = "Verified updates",
+            selfUrl = permanentUrl,
+            items = listOf(sampleAlert),
+            prefixWatcherTitle = true,
+            generatedAtMillis = 1_766_530_000_000L
+        )
+        assertTrue(rssXml.contains("<rss version=\"2.0\""))
+        assertTrue(rssXml.contains("scout-alert-42"))
+        assertTrue(rssXml.contains("&lt;Official &amp; Confirmed&gt;"))
+        assertTrue(rssXml.contains("https://rockstargames.com/newswire/pc"))
+
+        val connectedSettings = AppSettings(
+            hasGithubGistToken = true,
+            rssGistId = "abc123def456",
+            rssGistOwner = "donkeyhigh",
+            rssGistMasterUrl = permanentUrl
+        )
+        val opmlXml = ScoutRssManager.generateOpmlXml(
+            watchers = listOf(watcher),
+            settings = connectedSettings,
+            generatedAtMillis = 1_766_530_000_000L
+        )
+        assertTrue(opmlXml.contains("<opml version=\"2.0\">"))
+        assertTrue(opmlXml.contains("xmlUrl=\"https://gist.githubusercontent.com/donkeyhigh/abc123def456/raw/scout-ai-findings.xml\""))
+        assertTrue(opmlXml.contains("xmlUrl=\"https://gist.githubusercontent.com/donkeyhigh/abc123def456/raw/scout-watcher-5.xml\""))
     }
 }

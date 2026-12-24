@@ -12,7 +12,9 @@ import com.scout.notifier.data.model.WatcherMode
 import com.scout.notifier.data.prefs.AppSettings
 import com.scout.notifier.data.prefs.SettingsStore
 import com.scout.notifier.notification.NotificationHelper
+import com.scout.notifier.rss.ScoutRssManager
 import com.scout.notifier.util.HashUtils
+import com.scout.notifier.widget.ScoutWidgetUpdater
 
 data class SingleCheckSummary(
     val watcherId: Long,
@@ -28,7 +30,8 @@ class WatcherCheckEngine(
     private val db: ScoutDatabase,
     private val settingsStore: SettingsStore,
     private val geminiClient: GeminiClient,
-    private val notificationHelper: NotificationHelper
+    private val notificationHelper: NotificationHelper,
+    private val rssManager: ScoutRssManager? = null
 ) {
     private val watcherDao = db.watcherDao()
     private val alertDao = db.alertDao()
@@ -53,6 +56,27 @@ class WatcherCheckEngine(
                 summaries += executeWatcherCheck(watcher, settings, notifyOnMatch = true)
             }
         }
+        if (summaries.any { it.hadUpdate }) {
+            rssManager?.syncGistFeedsBestEffort()
+        }
+        ScoutWidgetUpdater.refreshAllWidgets(appContext)
+        return summaries
+    }
+
+    suspend fun runManualSweepAll(): List<SingleCheckSummary> {
+        val settings = settingsStore.getSnapshot()
+        if (!settings.hasApiKey) {
+            return emptyList()
+        }
+        val activeWatchers = watcherDao.getActiveWatchers()
+        val summaries = mutableListOf<SingleCheckSummary>()
+        for (watcher in activeWatchers) {
+            summaries += executeWatcherCheck(watcher, settings, notifyOnMatch = true)
+        }
+        if (summaries.any { it.hadUpdate }) {
+            rssManager?.syncGistFeedsBestEffort()
+        }
+        ScoutWidgetUpdater.refreshAllWidgets(appContext)
         return summaries
     }
 
@@ -65,7 +89,12 @@ class WatcherCheckEngine(
         if (!forceManual && (settings.globalPause || !watcher.isActive)) {
             return null
         }
-        return executeWatcherCheck(watcher, settings, notifyOnMatch = true)
+        val summary = executeWatcherCheck(watcher, settings, notifyOnMatch = true)
+        if (summary.hadUpdate) {
+            rssManager?.syncGistFeedsBestEffort()
+        }
+        ScoutWidgetUpdater.refreshAllWidgets(appContext)
+        return summary
     }
 
     private suspend fun expireWatcherIfStale(watcher: WatcherEntity, now: Long): Boolean {

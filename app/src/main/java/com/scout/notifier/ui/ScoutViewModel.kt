@@ -1,7 +1,9 @@
 package com.scout.notifier.ui
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -19,8 +21,10 @@ import com.scout.notifier.update.ReleaseUpdateInfo
 import com.scout.notifier.util.ApiKeyExtractor
 import com.scout.notifier.ui.util.UiFormatters
 import com.scout.notifier.voice.VoiceSessionUiState
+import com.scout.notifier.widget.ScoutWidgetUpdater
 import com.scout.notifier.worker.WorkScheduler
 import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -92,6 +96,12 @@ data class AppUpdateUiState(
     val lastCheckedAt: Long? = null
 )
 
+data class RssSyncUiState(
+    val isSyncing: Boolean = false,
+    val statusMessage: String? = null,
+    val isStatusError: Boolean = false
+)
+
 class ScoutViewModel(
     private val appContext: Context,
     private val container: AppContainer
@@ -101,6 +111,7 @@ class ScoutViewModel(
     private val settingsStore = container.settingsStore
     private val geminiClient = container.geminiClient
     private val checkEngine = container.checkEngine
+    private val rssManager = container.rssManager
     private val appUpdateManager = container.appUpdateManager
     private val voiceSessionManager = container.voiceSessionManager
 
@@ -167,6 +178,9 @@ class ScoutViewModel(
     private val _appUpdate = MutableStateFlow(AppUpdateUiState())
     val appUpdate: StateFlow<AppUpdateUiState> = _appUpdate.asStateFlow()
 
+    private val _rssSync = MutableStateFlow(RssSyncUiState())
+    val rssSync: StateFlow<RssSyncUiState> = _rssSync.asStateFlow()
+
     private var lastAutoIgnoredOrImportedClipboardKey: String? = null
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -181,6 +195,17 @@ class ScoutViewModel(
             }
         }
         checkForAppUpdates(silent = true)
+        ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+    }
+
+    fun openSpotlightComposer() {
+        _homeSection.value = HomeSection.FINDINGS
+        _spotlight.update {
+            it.copy(
+                isExpanded = true,
+                errorMessage = null
+            )
+        }
     }
 
     fun setHomeSection(section: HomeSection) {
@@ -341,6 +366,8 @@ class ScoutViewModel(
             }.onSuccess { (newId, title) ->
                 _spotlight.value = SpotlightSessionState()
                 _homeSection.value = HomeSection.WATCHES
+                ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+                viewModelScope.launch { rssManager.syncGistFeedsBestEffort() }
                 _snackbarEvents.tryEmit("Now watching: $title")
                 onWatcherCreated?.invoke(newId)
             }.onFailure { err ->
@@ -370,12 +397,14 @@ class ScoutViewModel(
     fun markAlertRead(alertId: Long) {
         viewModelScope.launch {
             repository.markAlertRead(alertId, isRead = true)
+            ScoutWidgetUpdater.enqueueRefreshAll(appContext)
         }
     }
 
     fun markAllAlertsRead() {
         viewModelScope.launch {
             repository.markAllAlertsRead()
+            ScoutWidgetUpdater.enqueueRefreshAll(appContext)
             _snackbarEvents.tryEmit("All updates marked as read")
         }
     }
@@ -384,6 +413,7 @@ class ScoutViewModel(
         viewModelScope.launch {
             repository.markAlertRead(alertId, isRead = true)
             repository.archiveAlert(alertId, archived = archived)
+            ScoutWidgetUpdater.enqueueRefreshAll(appContext)
             _snackbarEvents.tryEmit(if (archived) "Archived finding" else "Moved back to inbox")
         }
     }
@@ -395,6 +425,8 @@ class ScoutViewModel(
                 feedbackTag = feedbackTag,
                 archiveAlert = true
             )
+            ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+            rssManager.syncGistFeedsBestEffort()
             val label = if (feedbackTag == "too_early") "Too early" else "Not this"
             _snackbarEvents.tryEmit("Feedback saved ($label) — future checks will filter similar items")
         }
@@ -420,6 +452,7 @@ class ScoutViewModel(
             if (active && !settings.value.globalPause) {
                 WorkScheduler.schedulePeriodicWatcherSweep(appContext)
             }
+            ScoutWidgetUpdater.enqueueRefreshAll(appContext)
             _snackbarEvents.tryEmit(if (active) "Watch resumed" else "Watch paused")
         }
     }
@@ -427,6 +460,8 @@ class ScoutViewModel(
     fun deleteWatcher(watcherId: Long, onDeleted: (() -> Unit)? = null) {
         viewModelScope.launch {
             repository.deleteWatcher(watcherId)
+            ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+            rssManager.syncGistFeedsBestEffort()
             _snackbarEvents.tryEmit("Watch deleted")
             onDeleted?.invoke()
         }
@@ -449,6 +484,7 @@ class ScoutViewModel(
     fun updateWatcherFrequency(watcher: WatcherEntity, hours: Int) {
         viewModelScope.launch {
             repository.updateWatcher(watcher.copy(checkFrequencyHours = hours.coerceIn(1, 168)))
+            ScoutWidgetUpdater.enqueueRefreshAll(appContext)
             _snackbarEvents.tryEmit("Check interval updated")
         }
     }
@@ -472,6 +508,8 @@ class ScoutViewModel(
                     searchType = normalizedType
                 )
             )
+            ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+            rssManager.syncGistFeedsBestEffort()
             _snackbarEvents.tryEmit("Watch criteria updated")
         }
     }
@@ -543,6 +581,8 @@ class ScoutViewModel(
                         conversationJson = repository.encodeConversation(finalHistory)
                     )
                 )
+                ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+                rssManager.syncGistFeedsBestEffort()
                 _snackbarEvents.tryEmit("Watch updated via Gemini")
             } catch (e: Exception) {
                 _snackbarEvents.tryEmit(e.message ?: "Could not apply command")
@@ -762,6 +802,7 @@ class ScoutViewModel(
                 WorkScheduler.schedulePeriodicWatcherSweep(appContext, replaceExisting = true)
                 _snackbarEvents.tryEmit("Background checks active")
             }
+            ScoutWidgetUpdater.enqueueRefreshAll(appContext)
         }
     }
 
@@ -1163,12 +1204,146 @@ class ScoutViewModel(
                 voiceSessionManager.markSavingManualWatch(false)
                 voiceSessionManager.stopSession()
                 _homeSection.value = HomeSection.WATCHES
+                ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+                viewModelScope.launch { rssManager.syncGistFeedsBestEffort() }
                 _snackbarEvents.tryEmit("Now watching: $title")
             }.onFailure { err ->
                 voiceSessionManager.markSavingManualWatch(false)
                 _snackbarEvents.tryEmit(err.message ?: "Could not compile watch from voice session")
             }
         }
+    }
+
+    // --- RSS Feed Sync (Secret GitHub Gist), OPML Export & Home Widgets ---
+
+    fun readCurrentGithubGistToken(): String = settingsStore.getGithubGistToken()
+
+    fun saveAndSyncGithubGistToken(rawToken: String) {
+        val cleaned = rawToken.trim()
+        if (cleaned.isBlank()) {
+            val msg = "Paste a GitHub Personal Access Token (with 'gist' permission) first."
+            _rssSync.update { it.copy(statusMessage = msg, isStatusError = true) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+        settingsStore.setGithubGistToken(cleaned)
+        syncRssGistNow(autoCopyUrl = true)
+    }
+
+    fun syncRssGistNow(autoCopyUrl: Boolean = false) {
+        if (_rssSync.value.isSyncing) return
+        if (settingsStore.getGithubGistToken().isBlank()) {
+            val msg = "Connect a GitHub token (with 'gist' permission) first."
+            _rssSync.update { it.copy(statusMessage = msg, isStatusError = true) }
+            _snackbarEvents.tryEmit(msg)
+            return
+        }
+
+        _rssSync.update {
+            it.copy(
+                isSyncing = true,
+                statusMessage = "Syncing private RSS XML feed to GitHub Gist...",
+                isStatusError = false
+            )
+        }
+
+        viewModelScope.launch {
+            runCatching {
+                rssManager.syncGistFeeds()
+            }.onSuccess { summary ->
+                if (autoCopyUrl) {
+                    UiFormatters.copyToClipboard(
+                        appContext,
+                        "Scout AI RSS Feed URL",
+                        summary.masterRawUrl
+                    )
+                }
+                val msg = if (autoCopyUrl) {
+                    "AI RSS feed ready & copied to clipboard (${summary.itemCount} findings)"
+                } else {
+                    "Synced ${summary.itemCount} AI findings across ${summary.watcherCount} watches"
+                }
+                _rssSync.update {
+                    it.copy(
+                        isSyncing = false,
+                        statusMessage = msg,
+                        isStatusError = false
+                    )
+                }
+                _snackbarEvents.tryEmit(msg)
+            }.onFailure { err ->
+                val msg = err.message ?: "Failed to sync GitHub Gist RSS feed."
+                _rssSync.update {
+                    it.copy(
+                        isSyncing = false,
+                        statusMessage = msg,
+                        isStatusError = true
+                    )
+                }
+                _snackbarEvents.tryEmit(msg)
+            }
+        }
+    }
+
+    fun disconnectRssGist() {
+        settingsStore.setGithubGistToken("")
+        viewModelScope.launch {
+            settingsStore.clearRssGistMetadata()
+            _rssSync.value = RssSyncUiState(
+                statusMessage = "Disconnected GitHub Gist RSS sync.",
+                isStatusError = false
+            )
+            _snackbarEvents.tryEmit("GitHub Gist RSS token cleared")
+        }
+    }
+
+    fun saveOpmlToDocumentUri(targetUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val opmlXml = rssManager.buildOpmlForCurrentWatchers()
+                appContext.contentResolver.openOutputStream(targetUri)?.use { out ->
+                    out.write(opmlXml.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("Could not write OPML file.")
+            }.onSuccess {
+                _snackbarEvents.tryEmit("Saved scout-feeds.opml — ready to import in Beaky News")
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit("OPML save failed: ${err.message ?: "File error"}")
+            }
+        }
+    }
+
+    fun shareOpmlExportFile(activityContext: Context) {
+        viewModelScope.launch {
+            runCatching {
+                val opmlFile = rssManager.writeOpmlExportFile()
+                val uri = FileProvider.getUriForFile(
+                    appContext,
+                    "${appContext.packageName}.fileprovider",
+                    opmlFile
+                )
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/xml"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "Scout RSS Feeds (OPML)")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                activityContext.startActivity(
+                    Intent.createChooser(shareIntent, "Export Scout OPML Feeds")
+                )
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit("Could not share OPML file: ${err.message ?: "Error"}")
+            }
+        }
+    }
+
+    fun refreshHomeWidgetsNow() {
+        ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+        _snackbarEvents.tryEmit("Refreshed Scout home screen widgets")
+    }
+
+    fun emitSnackbar(message: String) {
+        _snackbarEvents.tryEmit(message)
     }
 
     override fun onCleared() {
@@ -1188,5 +1363,7 @@ class ScoutViewModel(
 
     companion object {
         const val GOOGLE_AI_STUDIO_KEYS_URL = "https://aistudio.google.com/app/apikey"
+        const val GITHUB_NEW_GIST_TOKEN_URL =
+            "https://github.com/settings/tokens/new?scopes=gist&description=Scout+AI+RSS"
     }
 }

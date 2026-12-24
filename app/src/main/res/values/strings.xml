@@ -5,4 +5,13 @@
     <string name="channel_instant_desc">High-priority notifications for confirmed watcher updates</string>
     <string name="channel_digest_name">Daily Digest</string>
     <string name="channel_digest_desc">Bundled updates delivered after quiet hours or at your scheduled digest time</string>
+
+    <string name="widget_compact_label">Scout Compact Bar</string>
+    <string name="widget_compact_desc">Unread count with quick New Watch, Live Voice, and Check Now actions</string>
+    <string name="widget_spotlight_label">Scout Spotlight Card</string>
+    <string name="widget_spotlight_desc">Latest confirmed AI finding with summary and instant source link</string>
+    <string name="widget_feed_label">Scout Findings Feed</string>
+    <string name="widget_feed_desc">Scrollable inbox feed of recent confirmed AI updates</string>
+    <string name="widget_watchers_label">Scout Active Watches</string>
+    <string name="widget_watchers_desc">Live status list of your active watches and check timestamps</string>
 </resources>

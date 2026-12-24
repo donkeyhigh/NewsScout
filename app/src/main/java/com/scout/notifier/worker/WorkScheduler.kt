@@ -82,6 +82,30 @@ object WorkScheduler {
         return request.id
     }
 
+    fun triggerImmediateSweepAll(context: Context): UUID {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        val input = Data.Builder()
+            .putLong(WatcherCheckWorker.KEY_WATCHER_ID, -1L)
+            .putBoolean(WatcherCheckWorker.KEY_FORCE_MANUAL, true)
+            .build()
+
+        val request = OneTimeWorkRequestBuilder<WatcherCheckWorker>()
+            .setConstraints(constraints)
+            .setInputData(input)
+            .addTag(TAG_MANUAL_CHECK)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "scout_manual_sweep_all",
+            ExistingWorkPolicy.REPLACE,
+            request
+        )
+        return request.id
+    }
+
     fun scheduleNextDailyDigest(
         context: Context,
         hour: Int,

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -97,6 +99,8 @@ import com.scout.notifier.data.model.ChatMessage
 import com.scout.notifier.data.model.NoiseThreshold
 import com.scout.notifier.data.model.SearchType
 import com.scout.notifier.data.model.WatcherMode
+import com.scout.notifier.data.prefs.AppSettings
+import com.scout.notifier.rss.ScoutRssManager
 import com.scout.notifier.ui.ScoutViewModel
 import com.scout.notifier.ui.theme.ScoutBackground
 import com.scout.notifier.ui.theme.ScoutBorder
@@ -142,6 +146,7 @@ fun WatcherDetailScreen(
     val watcher by watcherFlow.collectAsState(initial = null)
     val checkLogs by logsFlow.collectAsState(initial = emptyList())
     val watcherAlerts by alertsFlow.collectAsState(initial = emptyList())
+    val settings by viewModel.settings.collectAsState()
     val checkingIds by viewModel.checkingWatcherIds.collectAsState()
     val refiningIds by viewModel.refiningWatcherIds.collectAsState()
 
@@ -272,6 +277,18 @@ fun WatcherDetailScreen(
                         UiFormatters.openExternalUrl(context, url)
                     },
                     onEditCriteria = { showEditDialog = true }
+                )
+            }
+
+            // RSS Feed Card for Beaky News & External Readers
+            item(key = "watcher_rss_feed") {
+                WatcherRssExportSection(
+                    watcher = currentWatcher,
+                    settings = settings,
+                    onCopyUrl = { label, url ->
+                        UiFormatters.copyToClipboard(context, label, url)
+                        viewModel.emitSnackbar("Copied $label — paste into Beaky News")
+                    }
                 )
             }
 
@@ -1356,4 +1373,117 @@ private fun EditWatcherCriteriaDialog(
             }
         }
     )
+}
+
+@Composable
+private fun WatcherRssExportSection(
+    watcher: WatcherEntity,
+    settings: AppSettings,
+    onCopyUrl: (label: String, url: String) -> Unit
+) {
+    val aiWatcherUrl = remember(settings.rssGistOwner, settings.rssGistId, settings.rssGistMasterUrl, watcher.id) {
+        ScoutRssManager.buildWatcherAiGistUrl(settings, watcher.id)
+    }
+    val directSearchUrl = remember(watcher.title, watcher.criteria, watcher.targetUrl) {
+        ScoutRssManager.buildDirectWatcherRssUrl(watcher)
+    }
+
+    Column {
+        Text(
+            text = "RSS FEED (BEAKY NEWS / WIDGETS)",
+            style = MaterialTheme.typography.labelSmall,
+            color = ScoutTextMuted,
+            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+        )
+
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = ScoutSurface,
+            border = BorderStroke(1.dp, ScoutBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.RssFeed,
+                        contentDescription = null,
+                        tint = ScoutCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Follow \"${watcher.title}\" in an RSS Reader",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ScoutTextPrimary
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                Text(
+                    text = if (aiWatcherUrl != null) {
+                        "Copy the AI-filtered RSS feed (confirmed Gemini matches only) or the instant direct web RSS feed."
+                    } else {
+                        "Copy a standard HTTPS RSS feed URL for this watch to paste straight into Beaky News (connect GitHub Gist in Settings for AI-filtered RSS)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ScoutTextSecondary
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (aiWatcherUrl != null) {
+                    Button(
+                        onClick = { onCopyUrl("AI-Filtered Watch RSS URL", aiWatcherUrl) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ScoutCyan,
+                            contentColor = ScoutOnCyan
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Copy AI-Filtered RSS URL", fontWeight = FontWeight.SemiBold)
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                Surface(
+                    onClick = { onCopyUrl("Direct Watch RSS URL", directSearchUrl) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (aiWatcherUrl == null) ScoutCyanContainer else ScoutSurfaceElevated,
+                    border = BorderStroke(
+                        1.dp,
+                        if (aiWatcherUrl == null) ScoutBorderActive else ScoutBorder
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            tint = if (aiWatcherUrl == null) ScoutCyanBright else ScoutTextPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Copy Direct Search RSS URL (Zero Setup)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (aiWatcherUrl == null) ScoutCyanBright else ScoutTextPrimary
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

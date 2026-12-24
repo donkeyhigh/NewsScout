@@ -13,6 +13,9 @@ interface WatcherDao {
     @Query("SELECT * FROM watchers ORDER BY isActive DESC, createdAt DESC")
     fun observeAllWatchers(): Flow<List<WatcherEntity>>
 
+    @Query("SELECT * FROM watchers ORDER BY isActive DESC, createdAt DESC")
+    suspend fun getAllWatchers(): List<WatcherEntity>
+
     @Query("SELECT * FROM watchers WHERE isActive = 1 ORDER BY createdAt DESC")
     fun observeActiveWatchers(): Flow<List<WatcherEntity>>
 
@@ -93,6 +96,37 @@ interface AlertDao {
 
     @Query("SELECT COUNT(*) FROM alerts WHERE isRead = 0 AND isArchived = 0")
     fun observeUnreadCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM alerts WHERE isRead = 0 AND isArchived = 0")
+    suspend fun getUnreadCount(): Int
+
+    @Query(
+        """
+        SELECT alerts.*,
+               watchers.title AS watcherTitle,
+               watchers.searchType AS watcherSearchType
+        FROM alerts
+        INNER JOIN watchers ON watchers.id = alerts.watcherId
+        WHERE alerts.isArchived = 0
+        ORDER BY alerts.createdAt DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getRecentInboxAlertsWithWatcher(limit: Int = 30): List<AlertWithWatcher>
+
+    @Query(
+        """
+        SELECT alerts.*,
+               watchers.title AS watcherTitle,
+               watchers.searchType AS watcherSearchType
+        FROM alerts
+        INNER JOIN watchers ON watchers.id = alerts.watcherId
+        WHERE (alerts.feedbackTag IS NULL OR alerts.feedbackTag = '')
+        ORDER BY alerts.createdAt DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getRecentFeedAlertsWithWatcher(limit: Int = 60): List<AlertWithWatcher>
 
     @Query("SELECT * FROM alerts WHERE isPendingDigest = 1 AND isArchived = 0 ORDER BY createdAt DESC")
     suspend fun getPendingDigestAlerts(): List<AlertEntity>

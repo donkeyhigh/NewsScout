@@ -33,12 +33,17 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.RssFeed
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -81,8 +86,11 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.scout.notifier.BuildConfig
 import com.scout.notifier.data.gemini.GeminiModelOption
+import com.scout.notifier.data.prefs.AppSettings
+import com.scout.notifier.rss.ScoutRssManager
 import com.scout.notifier.ui.AppUpdateUiState
 import com.scout.notifier.ui.ModelManagementState
+import com.scout.notifier.ui.RssSyncUiState
 import com.scout.notifier.ui.ScoutViewModel
 import com.scout.notifier.ui.components.ApiKeySetupContent
 import com.scout.notifier.update.AppUpdateManager
@@ -123,6 +131,16 @@ fun SettingsScreen(
     val apiKeyOnboarding by viewModel.apiKeyOnboarding.collectAsState()
     val modelState by viewModel.modelManagement.collectAsState()
     val appUpdate by viewModel.appUpdate.collectAsState()
+    val rssSync by viewModel.rssSync.collectAsState()
+    val watchers by viewModel.allWatchers.collectAsState()
+
+    val saveOpmlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/xml")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.saveOpmlToDocumentUri(uri)
+        }
+    }
 
     var activeTimePicker by remember { mutableStateOf<ActiveTimePicker?>(null) }
 
@@ -232,6 +250,39 @@ fun SettingsScreen(
                     onToggleAutoSelect = viewModel::setAutoSelectModel,
                     onRefreshModels = viewModel::refreshAvailableModels,
                     onSelectAndTestModel = viewModel::selectAndTestModel
+                )
+            }
+
+            // 2.5. RSS Export (Beaky News / External Readers) & 4 Home Screen Widgets
+            item(key = "rss_and_widgets_section") {
+                SettingsSectionHeader("RSS EXPORT (BEAKY NEWS) & HOME WIDGETS")
+                RssAndWidgetsSettingsCard(
+                    settings = settings,
+                    rssState = rssSync,
+                    watcherCount = watchers.size,
+                    onOpenGitHubTokenPage = {
+                        UiFormatters.openExternalUrl(context, ScoutViewModel.GITHUB_NEW_GIST_TOKEN_URL)
+                    },
+                    onSaveAndSyncGistToken = viewModel::saveAndSyncGithubGistToken,
+                    onSyncNow = { viewModel.syncRssGistNow(autoCopyUrl = false) },
+                    onCopyMasterUrl = {
+                        if (settings.rssGistMasterUrl.isNotBlank()) {
+                            UiFormatters.copyToClipboard(
+                                context,
+                                "Scout AI RSS Feed URL",
+                                settings.rssGistMasterUrl
+                            )
+                            viewModel.emitSnackbar("Copied AI RSS URL — paste directly into Beaky News")
+                        }
+                    },
+                    onDisconnectGist = viewModel::disconnectRssGist,
+                    onSaveOpmlFile = {
+                        saveOpmlLauncher.launch(ScoutRssManager.OPML_EXPORT_FILENAME)
+                    },
+                    onShareOpmlFile = {
+                        viewModel.shareOpmlExportFile(context)
+                    },
+                    onRefreshWidgets = viewModel::refreshHomeWidgetsNow
                 )
             }
 
@@ -1236,5 +1287,371 @@ private fun checkNotificationPermission(context: android.content.Context): Boole
         ) == PackageManager.PERMISSION_GRANTED
     } else {
         NotificationManagerCompat.from(context).areNotificationsEnabled()
+    }
+}
+
+@Composable
+private fun RssAndWidgetsSettingsCard(
+    settings: AppSettings,
+    rssState: RssSyncUiState,
+    watcherCount: Int,
+    onOpenGitHubTokenPage: () -> Unit,
+    onSaveAndSyncGistToken: (String) -> Unit,
+    onSyncNow: () -> Unit,
+    onCopyMasterUrl: () -> Unit,
+    onDisconnectGist: () -> Unit,
+    onSaveOpmlFile: () -> Unit,
+    onShareOpmlFile: () -> Unit,
+    onRefreshWidgets: () -> Unit
+) {
+    var tokenInput by rememberSaveable { mutableStateOf("") }
+    var showTokenEditor by rememberSaveable { mutableStateOf(!settings.hasGithubGistToken) }
+
+    val hasActiveFeed = settings.rssGistMasterUrl.isNotBlank()
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = ScoutSurface,
+        border = BorderStroke(
+            1.dp,
+            if (hasActiveFeed) ScoutBorderActive else ScoutBorder
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            // Header: AI-Filtered RSS Feed for Beaky News
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.RssFeed,
+                        contentDescription = null,
+                        tint = if (hasActiveFeed) ScoutGreen else ScoutCyan,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "External RSS Feed (Beaky News)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = ScoutTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (hasActiveFeed) {
+                                "Private GitHub Gist live • Auto-updates on every confirmed AI match"
+                            } else {
+                                "Paste an AI-filtered HTTPS RSS link or import OPML into Beaky News"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ScoutTextSecondary
+                        )
+                    }
+                }
+            }
+
+            if (hasActiveFeed) {
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ScoutSurfaceSubtle,
+                    border = BorderStroke(1.dp, ScoutBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onCopyMasterUrl() }
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "MASTER AI FINDINGS RSS URL (TAP TO COPY)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ScoutCyan
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = settings.rssGistMasterUrl,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ScoutTextPrimary,
+                            maxLines = 2,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
+                        if (settings.rssLastSyncedAt > 0L) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Last synced ${UiFormatters.formatRelativeTime(settings.rssLastSyncedAt)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ScoutTextMuted
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onCopyMasterUrl,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ScoutCyan,
+                            contentColor = ScoutOnCyan
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Copy AI RSS URL", fontWeight = FontWeight.SemiBold)
+                    }
+
+                    OutlinedButton(
+                        onClick = onSyncNow,
+                        enabled = !rssState.isSyncing,
+                        border = BorderStroke(1.dp, ScoutBorderActive),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        if (rssState.isSyncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = ScoutCyan
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                tint = ScoutCyanBright,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Sync", color = ScoutCyanBright)
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = { showTokenEditor = !showTokenEditor }) {
+                        Text(
+                            text = if (showTokenEditor) "Hide GitHub Token" else "Update GitHub Token",
+                            color = ScoutTextSecondary
+                        )
+                    }
+                    TextButton(onClick = onDisconnectGist) {
+                        Text("Disconnect", color = ScoutCoral)
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = showTokenEditor || !hasActiveFeed) {
+                Column(modifier = Modifier.padding(top = 10.dp)) {
+                    Text(
+                        text = "AI-Filtered Cloud RSS (1-time setup): create a GitHub token with 'gist' scope, paste it below, and Scout will host & auto-update your private HTTPS RSS feed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ScoutTextSecondary
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedButton(
+                        onClick = onOpenGitHubTokenPage,
+                        border = BorderStroke(1.dp, ScoutBorderActive),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("1. Open GitHub Token Page ('gist' pre-selected)", color = ScoutCyanBright)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = null,
+                            tint = ScoutCyanBright,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = { Text("2. Paste GitHub Token (ghp_...)") },
+                        singleLine = true,
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ScoutCyan,
+                            unfocusedBorderColor = ScoutBorder,
+                            focusedLabelColor = ScoutCyan
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Button(
+                        onClick = {
+                            onSaveAndSyncGistToken(tokenInput)
+                            tokenInput = ""
+                            showTokenEditor = false
+                        },
+                        enabled = tokenInput.isNotBlank() && !rssState.isSyncing,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ScoutCyan,
+                            contentColor = ScoutOnCyan
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (rssState.isSyncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = ScoutOnCyan
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Creating Private RSS Feed...")
+                        } else {
+                            Text("Connect & Copy AI RSS Link", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            if (!rssState.statusMessage.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (rssState.isStatusError) ScoutCoralContainer else ScoutCyanContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = rssState.statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (rssState.isStatusError) ScoutCoral else ScoutCyanBright,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(color = ScoutBorder)
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // OPML Export for Beaky News ("Import OMPL file")
+            Text(
+                text = "OPML Feed List Export ($watcherCount watches)",
+                style = MaterialTheme.typography.titleSmall,
+                color = ScoutTextPrimary
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = if (hasActiveFeed) {
+                    "Exports your Master AI feed + individual AI feeds for every watch into one .opml file for Beaky News."
+                } else {
+                    "Zero-setup export: saves standard HTTPS search RSS feeds for all your watches into one .opml file for Beaky News."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = ScoutTextSecondary
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onSaveOpmlFile,
+                    border = BorderStroke(1.dp, ScoutBorderActive),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        tint = ScoutCyanBright,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Save .opml", color = ScoutCyanBright)
+                }
+
+                OutlinedButton(
+                    onClick = onShareOpmlFile,
+                    border = BorderStroke(1.dp, ScoutBorder),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Share,
+                        contentDescription = null,
+                        tint = ScoutTextPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Share .opml", color = ScoutTextPrimary)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(color = ScoutBorder)
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 4 Native Scout Home Screen Widgets info + manual refresh
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Widgets,
+                        contentDescription = null,
+                        tint = ScoutCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "4 Scout Home Screen Widgets",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = ScoutTextPrimary
+                        )
+                        Text(
+                            text = "Long-press home screen → Widgets → Scout (Compact Bar, Spotlight Card, Findings Feed, Active Watches)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ScoutTextSecondary
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                OutlinedButton(
+                    onClick = onRefreshWidgets,
+                    border = BorderStroke(1.dp, ScoutBorder),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Refresh", color = ScoutTextPrimary)
+                }
+            }
+        }
     }
 }

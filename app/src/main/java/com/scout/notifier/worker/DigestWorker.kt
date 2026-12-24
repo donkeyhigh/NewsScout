@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.scout.notifier.ScoutApp
+import com.scout.notifier.widget.ScoutWidgetUpdater
 
 class DigestWorker(
     appContext: Context,
@@ -29,6 +30,7 @@ class DigestWorker(
                 }
                 container.notificationHelper.notifyDigest(pendingAlerts)
                 alertDao.clearPendingDigest(pendingAlerts.map { it.id })
+                ScoutWidgetUpdater.refreshAllWidgets(applicationContext)
             }
 
             if (settings.digestEnabled) {

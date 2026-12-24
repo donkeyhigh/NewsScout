@@ -26,6 +26,9 @@ class WatcherCheckWorker(
                 } else {
                     Result.success()
                 }
+            } else if (forceManual) {
+                container.checkEngine.runManualSweepAll()
+                Result.success()
             } else {
                 container.checkEngine.runPeriodicSweep()
                 Result.success()

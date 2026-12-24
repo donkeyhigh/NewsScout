@@ -7,6 +7,7 @@ import com.scout.notifier.data.gemini.MarketplaceExtractor
 import com.scout.notifier.data.prefs.SettingsStore
 import com.scout.notifier.data.repository.ScoutRepository
 import com.scout.notifier.notification.NotificationHelper
+import com.scout.notifier.rss.ScoutRssManager
 import com.scout.notifier.update.AppUpdateManager
 import com.scout.notifier.voice.ScoutVoiceSessionManager
 import com.scout.notifier.worker.WatcherCheckEngine
@@ -42,13 +43,22 @@ class AppContainer(context: Context) {
         NotificationHelper(appContext)
     }
 
+    val rssManager: ScoutRssManager by lazy {
+        ScoutRssManager(
+            appContext = appContext,
+            db = database,
+            settingsStore = settingsStore
+        )
+    }
+
     val checkEngine: WatcherCheckEngine by lazy {
         WatcherCheckEngine(
             appContext = appContext,
             db = database,
             settingsStore = settingsStore,
             geminiClient = geminiClient,
-            notificationHelper = notificationHelper
+            notificationHelper = notificationHelper,
+            rssManager = rssManager
         )
     }
 

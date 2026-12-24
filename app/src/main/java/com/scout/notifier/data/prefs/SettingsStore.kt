@@ -40,7 +40,12 @@ data class AppSettings(
     val totalCandidateTokens: Long = 0L,
     val totalTokensUsed: Long = 0L,
     val totalChecksCount: Long = 0L,
-    val hasApiKey: Boolean = false
+    val hasApiKey: Boolean = false,
+    val hasGithubGistToken: Boolean = false,
+    val rssGistId: String = "",
+    val rssGistOwner: String = "",
+    val rssGistMasterUrl: String = "",
+    val rssLastSyncedAt: Long = 0L
 ) {
     fun isWithinQuietHours(now: LocalTime = LocalTime.now()): Boolean {
         if (!quietHoursEnabled) return false
@@ -63,11 +68,13 @@ class SettingsStore(private val context: Context) {
     }
 
     private val hasApiKeyState = MutableStateFlow(readApiKeyInternal().isNotBlank())
+    private val hasGithubTokenState = MutableStateFlow(readGithubGistTokenInternal().isNotBlank())
 
     val settingsFlow: Flow<AppSettings> = combine(
         context.scoutDataStore.data,
-        hasApiKeyState
-    ) { prefs, hasKey ->
+        hasApiKeyState,
+        hasGithubTokenState
+    ) { prefs, hasKey, hasGistToken ->
         val cachedModels = GeminiModelCatalog.decodeCachedList(
             prefs[KEY_CACHED_MODELS_JSON].orEmpty()
         )
@@ -107,7 +114,12 @@ class SettingsStore(private val context: Context) {
             totalCandidateTokens = prefs[KEY_CANDIDATE_TOKENS] ?: 0L,
             totalTokensUsed = prefs[KEY_TOTAL_TOKENS] ?: 0L,
             totalChecksCount = prefs[KEY_TOTAL_CHECKS] ?: 0L,
-            hasApiKey = hasKey
+            hasApiKey = hasKey,
+            hasGithubGistToken = hasGistToken,
+            rssGistId = prefs[KEY_RSS_GIST_ID].orEmpty(),
+            rssGistOwner = prefs[KEY_RSS_GIST_OWNER].orEmpty(),
+            rssGistMasterUrl = prefs[KEY_RSS_GIST_MASTER_URL].orEmpty(),
+            rssLastSyncedAt = prefs[KEY_RSS_LAST_SYNCED_AT] ?: 0L
         )
     }
 
@@ -119,6 +131,37 @@ class SettingsStore(private val context: Context) {
         val cleaned = apiKey.trim()
         encryptedPrefs.edit().putString(SECRET_GEMINI_API_KEY, cleaned).apply()
         hasApiKeyState.value = cleaned.isNotBlank()
+    }
+
+    fun getGithubGistToken(): String = readGithubGistTokenInternal()
+
+    fun setGithubGistToken(token: String) {
+        val cleaned = token.trim()
+        encryptedPrefs.edit().putString(SECRET_GITHUB_GIST_TOKEN, cleaned).apply()
+        hasGithubTokenState.value = cleaned.isNotBlank()
+    }
+
+    suspend fun saveRssGistMetadata(
+        gistId: String,
+        owner: String,
+        masterRawUrl: String,
+        syncedAt: Long = System.currentTimeMillis()
+    ) {
+        context.scoutDataStore.edit { prefs ->
+            prefs[KEY_RSS_GIST_ID] = gistId.trim()
+            prefs[KEY_RSS_GIST_OWNER] = owner.trim()
+            prefs[KEY_RSS_GIST_MASTER_URL] = masterRawUrl.trim()
+            prefs[KEY_RSS_LAST_SYNCED_AT] = syncedAt
+        }
+    }
+
+    suspend fun clearRssGistMetadata() {
+        context.scoutDataStore.edit { prefs ->
+            prefs.remove(KEY_RSS_GIST_ID)
+            prefs.remove(KEY_RSS_GIST_OWNER)
+            prefs.remove(KEY_RSS_GIST_MASTER_URL)
+            prefs.remove(KEY_RSS_LAST_SYNCED_AT)
+        }
     }
 
     suspend fun setGlobalPause(paused: Boolean) {
@@ -235,6 +278,10 @@ class SettingsStore(private val context: Context) {
         return encryptedPrefs.getString(SECRET_GEMINI_API_KEY, "")?.trim().orEmpty()
     }
 
+    private fun readGithubGistTokenInternal(): String {
+        return encryptedPrefs.getString(SECRET_GITHUB_GIST_TOKEN, "")?.trim().orEmpty()
+    }
+
     private fun createEncryptedPrefs(appContext: Context): SharedPreferences {
         return try {
             buildEncryptedPrefs(appContext)
@@ -264,6 +311,7 @@ class SettingsStore(private val context: Context) {
 
         private const val ENCRYPTED_PREFS_FILE = "scout_secure_secrets"
         private const val SECRET_GEMINI_API_KEY = "gemini_api_key"
+        private const val SECRET_GITHUB_GIST_TOKEN = "github_gist_token"
 
         private val KEY_GLOBAL_PAUSE = booleanPreferencesKey("global_pause")
         private val KEY_QUIET_ENABLED = booleanPreferencesKey("quiet_hours_enabled")
@@ -282,6 +330,10 @@ class SettingsStore(private val context: Context) {
         private val KEY_CANDIDATE_TOKENS = longPreferencesKey("total_candidate_tokens")
         private val KEY_TOTAL_TOKENS = longPreferencesKey("total_tokens_used")
         private val KEY_TOTAL_CHECKS = longPreferencesKey("total_checks_count")
+        private val KEY_RSS_GIST_ID = stringPreferencesKey("rss_gist_id")
+        private val KEY_RSS_GIST_OWNER = stringPreferencesKey("rss_gist_owner")
+        private val KEY_RSS_GIST_MASTER_URL = stringPreferencesKey("rss_gist_master_url")
+        private val KEY_RSS_LAST_SYNCED_AT = longPreferencesKey("rss_last_synced_at")
 
         @Volatile
         private var INSTANCE: SettingsStore? = null

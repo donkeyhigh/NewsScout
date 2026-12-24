@@ -59,6 +59,73 @@
             </intent-filter>
         </receiver>
 
+        <!-- Home Screen Widgets (4 Layouts) -->
+        <receiver
+            android:name=".widget.ScoutCompactWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_compact_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_compact" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.ScoutSpotlightWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_spotlight_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_spotlight" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.ScoutFeedWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_feed_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_feed" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.ScoutWatchersWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_watchers_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_watchers" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.ScoutWidgetActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.scout.notifier.action.WIDGET_CHECK_ALL" />
+            </intent-filter>
+        </receiver>
+
+        <service
+            android:name=".widget.ScoutFeedRemoteViewsService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+
+        <service
+            android:name=".widget.ScoutWatchersRemoteViewsService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

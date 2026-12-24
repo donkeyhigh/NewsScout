@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.scout.notifier.ScoutApp
+import com.scout.notifier.widget.ScoutWidgetUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,6 +33,7 @@ class BootReceiver : BroadcastReceiver() {
                         minute = settings.digestMinute
                     )
                 }
+                ScoutWidgetUpdater.refreshAllWidgets(context)
             } finally {
                 pendingResult.finish()
             }

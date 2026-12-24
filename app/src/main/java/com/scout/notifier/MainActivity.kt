@@ -32,6 +32,8 @@ import com.scout.notifier.ui.screens.HomeScreen
 import com.scout.notifier.ui.screens.SettingsScreen
 import com.scout.notifier.ui.screens.WatcherDetailScreen
 import com.scout.notifier.ui.theme.ScoutTheme
+import com.scout.notifier.ui.util.UiFormatters
+import com.scout.notifier.widget.ScoutWidgetUpdater
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 
@@ -40,6 +42,10 @@ class MainActivity : ComponentActivity() {
     private val deepLinkAlertId = MutableStateFlow<Long?>(null)
     private val deepLinkWatcherId = MutableStateFlow<Long?>(null)
     private val pendingSharedPayload = MutableStateFlow<String?>(null)
+    private val pendingWidgetSection = MutableStateFlow<String?>(null)
+    private val pendingWidgetNewWatch = MutableStateFlow(false)
+    private val pendingWidgetVoice = MutableStateFlow(false)
+    private val pendingWidgetExternalUrl = MutableStateFlow<String?>(null)
     private val windowFocusSignal = MutableStateFlow(0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,6 +70,14 @@ class MainActivity : ComponentActivity() {
                 val notifPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
                 ) { /* User choice persisted by OS */ }
+
+                val widgetMicPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (granted) {
+                        scoutViewModel.startVoiceConversation()
+                    }
+                }
 
                 LaunchedEffect(Unit) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -102,14 +116,62 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Handle notification tap deep links
+                // Handle notification and home-screen widget tap deep links
                 val pendingAlertId by deepLinkAlertId.collectAsState()
                 val pendingWatcherId by deepLinkWatcherId.collectAsState()
+                val widgetSection by pendingWidgetSection.collectAsState()
+                val widgetNewWatch by pendingWidgetNewWatch.collectAsState()
+                val widgetStartVoice by pendingWidgetVoice.collectAsState()
+                val widgetExtUrl by pendingWidgetExternalUrl.collectAsState()
                 val voiceState by scoutViewModel.voiceState.collectAsState()
 
-                LaunchedEffect(pendingAlertId, pendingWatcherId) {
+                LaunchedEffect(
+                    pendingAlertId,
+                    pendingWatcherId,
+                    widgetSection,
+                    widgetNewWatch,
+                    widgetStartVoice,
+                    widgetExtUrl
+                ) {
                     val alertId = pendingAlertId
                     val watcherId = pendingWatcherId
+                    val targetSection = widgetSection
+                    val openNewWatch = widgetNewWatch
+                    val openVoice = widgetStartVoice
+                    val externalUrl = widgetExtUrl
+
+                    if (!targetSection.isNullOrBlank()) {
+                        pendingWidgetSection.value = null
+                        navController.popBackStack("home", inclusive = false)
+                        scoutViewModel.setHomeSection(
+                            if (targetSection == ScoutWidgetUpdater.SECTION_WATCHES) {
+                                HomeSection.WATCHES
+                            } else {
+                                HomeSection.FINDINGS
+                            }
+                        )
+                    }
+
+                    if (openNewWatch) {
+                        pendingWidgetNewWatch.value = false
+                        navController.popBackStack("home", inclusive = false)
+                        scoutViewModel.openSpotlightComposer()
+                    }
+
+                    if (openVoice) {
+                        pendingWidgetVoice.value = false
+                        navController.popBackStack("home", inclusive = false)
+                        val hasMic = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasMic) {
+                            scoutViewModel.startVoiceConversation()
+                        } else {
+                            widgetMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+
                     if (alertId != null && alertId > 0L) {
                         scoutViewModel.markAlertRead(alertId)
                         scoutViewModel.setHomeSection(HomeSection.FINDINGS)
@@ -120,6 +182,11 @@ class MainActivity : ComponentActivity() {
                         navController.navigate("watcher/$watcherId") {
                             launchSingleTop = true
                         }
+                    }
+
+                    if (!externalUrl.isNullOrBlank()) {
+                        pendingWidgetExternalUrl.value = null
+                        UiFormatters.openExternalUrl(this@MainActivity, externalUrl)
                     }
                 }
 
@@ -204,6 +271,28 @@ class MainActivity : ComponentActivity() {
         if (watcherId > 0L) {
             deepLinkWatcherId.value = watcherId
             intent.removeExtra(NotificationHelper.EXTRA_WATCHER_ID)
+        }
+
+        val widgetSection = intent.getStringExtra(ScoutWidgetUpdater.EXTRA_WIDGET_SECTION)
+        if (!widgetSection.isNullOrBlank()) {
+            pendingWidgetSection.value = widgetSection
+            intent.removeExtra(ScoutWidgetUpdater.EXTRA_WIDGET_SECTION)
+        }
+
+        if (intent.getBooleanExtra(ScoutWidgetUpdater.EXTRA_WIDGET_NEW_WATCH, false)) {
+            pendingWidgetNewWatch.value = true
+            intent.removeExtra(ScoutWidgetUpdater.EXTRA_WIDGET_NEW_WATCH)
+        }
+
+        if (intent.getBooleanExtra(ScoutWidgetUpdater.EXTRA_WIDGET_START_VOICE, false)) {
+            pendingWidgetVoice.value = true
+            intent.removeExtra(ScoutWidgetUpdater.EXTRA_WIDGET_START_VOICE)
+        }
+
+        val extUrl = intent.getStringExtra(ScoutWidgetUpdater.EXTRA_WIDGET_EXTERNAL_URL)
+        if (!extUrl.isNullOrBlank()) {
+            pendingWidgetExternalUrl.value = extUrl
+            intent.removeExtra(ScoutWidgetUpdater.EXTRA_WIDGET_EXTERNAL_URL)
         }
 
         when (intent.action) {
