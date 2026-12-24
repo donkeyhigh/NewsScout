@@ -8,6 +8,7 @@ import com.scout.notifier.data.prefs.SettingsStore
 import com.scout.notifier.data.repository.ScoutRepository
 import com.scout.notifier.notification.NotificationHelper
 import com.scout.notifier.update.AppUpdateManager
+import com.scout.notifier.voice.ScoutVoiceSessionManager
 import com.scout.notifier.worker.WatcherCheckEngine
 
 class AppContainer(context: Context) {
@@ -53,5 +54,14 @@ class AppContainer(context: Context) {
 
     val appUpdateManager: AppUpdateManager by lazy {
         AppUpdateManager(appContext)
+    }
+
+    val voiceSessionManager: ScoutVoiceSessionManager by lazy {
+        ScoutVoiceSessionManager(
+            appContext = appContext,
+            geminiClient = geminiClient,
+            repository = repository,
+            settingsStore = settingsStore
+        )
     }
 }

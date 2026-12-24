@@ -75,6 +75,55 @@ object GeminiModelCatalog {
         )
     )
 
+    val FALLBACK_LIVE_VOICE_MODELS: List<String> = listOf(
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+        "gemini-2.5-flash-native-audio-preview-09-2025",
+        "gemini-live-2.5-flash-preview",
+        "gemini-2.0-flash-live-001",
+        "gemini-2.0-flash-exp"
+    )
+
+    /**
+     * Extracts and ranks models supporting real-time bidirectional voice (`bidiGenerateContent`)
+     * from Google's `/v1beta/models` catalog response.
+     */
+    fun parseAndRankLiveVoiceModels(rawBody: String): List<String> {
+        if (rawBody.isBlank()) return emptyList()
+        val root = runCatching { json.parseToJsonElement(rawBody).jsonObject }.getOrNull()
+            ?: return emptyList()
+        val modelsArray = root["models"]?.jsonArray ?: return emptyList()
+
+        val candidates = ArrayList<Pair<String, Double>>()
+        for (element in modelsArray) {
+            val obj = element.jsonObject
+            val id = obj["name"]?.jsonPrimitive?.contentOrNull
+                ?.trim()
+                ?.removePrefix("models/")
+                ?.trim()
+                .orEmpty()
+            if (id.isEmpty()) continue
+            val methods = obj["supportedGenerationMethods"]?.jsonArray
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                .orEmpty()
+            if ("bidiGenerateContent" !in methods) continue
+
+            val lower = id.lowercase()
+            val version = extractVersion(lower) ?: 2.5
+            var score = version * 100.0
+            if (lower.contains("native-audio")) score += 80.0
+            if (lower.contains("live")) score += 60.0
+            if (lower.contains("flash")) score += 30.0
+            if (lower.contains("duplex")) score -= 120.0
+            if (lower.contains("-exp")) score -= 40.0
+            candidates += id to score
+        }
+
+        return candidates
+            .sortedWith(compareByDescending<Pair<String, Double>> { it.second }.thenBy { it.first })
+            .map { it.first }
+            .distinct()
+    }
+
     fun isRetiredLegacyModel(modelId: String?): Boolean {
         val clean = modelId?.trim()?.removePrefix("models/")?.lowercase().orEmpty()
         if (clean.isEmpty()) return true

@@ -10,6 +10,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -25,6 +27,7 @@ import androidx.navigation.navArgument
 import com.scout.notifier.notification.NotificationHelper
 import com.scout.notifier.ui.HomeSection
 import com.scout.notifier.ui.ScoutViewModel
+import com.scout.notifier.ui.components.VoiceConversationOverlay
 import com.scout.notifier.ui.screens.HomeScreen
 import com.scout.notifier.ui.screens.SettingsScreen
 import com.scout.notifier.ui.screens.WatcherDetailScreen
@@ -102,6 +105,7 @@ class MainActivity : ComponentActivity() {
                 // Handle notification tap deep links
                 val pendingAlertId by deepLinkAlertId.collectAsState()
                 val pendingWatcherId by deepLinkWatcherId.collectAsState()
+                val voiceState by scoutViewModel.voiceState.collectAsState()
 
                 LaunchedEffect(pendingAlertId, pendingWatcherId) {
                     val alertId = pendingAlertId
@@ -119,43 +123,55 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                NavHost(
-                    navController = navController,
-                    startDestination = "home"
-                ) {
-                    composable(route = "home") {
-                        HomeScreen(
-                            viewModel = scoutViewModel,
-                            snackbarHostState = snackbarHostState,
-                            onOpenWatcherDetail = { watcherId ->
-                                navController.navigate("watcher/$watcherId")
-                            },
-                            onOpenSettings = {
-                                navController.navigate("settings")
-                            }
-                        )
+                Box(modifier = androidx.compose.ui.Modifier.fillMaxSize()) {
+                    NavHost(
+                        navController = navController,
+                        startDestination = "home"
+                    ) {
+                        composable(route = "home") {
+                            HomeScreen(
+                                viewModel = scoutViewModel,
+                                snackbarHostState = snackbarHostState,
+                                onOpenWatcherDetail = { watcherId ->
+                                    navController.navigate("watcher/$watcherId")
+                                },
+                                onOpenSettings = {
+                                    navController.navigate("settings")
+                                }
+                            )
+                        }
+
+                        composable(
+                            route = "watcher/{watcherId}",
+                            arguments = listOf(
+                                navArgument("watcherId") { type = NavType.LongType }
+                            )
+                        ) { backStackEntry ->
+                            val watcherId = backStackEntry.arguments?.getLong("watcherId") ?: 0L
+                            WatcherDetailScreen(
+                                watcherId = watcherId,
+                                viewModel = scoutViewModel,
+                                snackbarHostState = snackbarHostState,
+                                onNavigateBack = { navController.popBackStack() }
+                            )
+                        }
+
+                        composable(route = "settings") {
+                            SettingsScreen(
+                                viewModel = scoutViewModel,
+                                snackbarHostState = snackbarHostState,
+                                onNavigateBack = { navController.popBackStack() }
+                            )
+                        }
                     }
 
-                    composable(
-                        route = "watcher/{watcherId}",
-                        arguments = listOf(
-                            navArgument("watcherId") { type = NavType.LongType }
-                        )
-                    ) { backStackEntry ->
-                        val watcherId = backStackEntry.arguments?.getLong("watcherId") ?: 0L
-                        WatcherDetailScreen(
-                            watcherId = watcherId,
-                            viewModel = scoutViewModel,
-                            snackbarHostState = snackbarHostState,
-                            onNavigateBack = { navController.popBackStack() }
-                        )
-                    }
-
-                    composable(route = "settings") {
-                        SettingsScreen(
-                            viewModel = scoutViewModel,
-                            snackbarHostState = snackbarHostState,
-                            onNavigateBack = { navController.popBackStack() }
+                    if (voiceState.isOverlayVisible) {
+                        VoiceConversationOverlay(
+                            state = voiceState,
+                            onOrbTapped = scoutViewModel::onVoiceOrbTapped,
+                            onToggleMute = scoutViewModel::toggleVoiceMute,
+                            onSaveTranscriptAsWatch = scoutViewModel::saveWatchFromVoiceTranscript,
+                            onEndSession = scoutViewModel::stopVoiceConversation
                         )
                     }
                 }

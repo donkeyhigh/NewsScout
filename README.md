@@ -4,7 +4,7 @@ Scout is a native Android app (Kotlin + Jetpack Compose + Material 3 Dark) that 
 
 ## Highlights
 - **Silence by default:** Set-and-forget watches with `Confirmed Only` and `One-Shot` modes, Quiet Hours, and Daily Digest bundling.
-- **Spotlight Watch Builder:** Create or refine watches in natural language or save immediately in one tap.
+- **Spotlight Watch Builder & Live Voice Mode:** Create or refine watches by typing or via **Scout Live Voice** (real-time Gemini Live WebSocket audio with barge-in + automatic continuous Speech/TTS fallback, supporting natural spoken conversation and 8 live voice tools to create watches, read recent findings, and manage watches hands-free).
 - **Future-Proof Gemini Engine:** Live `/v1beta/models` catalog discovery, automatic quota failover, and free-tier RSS/web search grounding fallback.
 - **One-Tap In-App Updates:** Checks [GitHub Releases](https://github.com/donkeyhigh/NewsScout/releases/latest), downloads new signed `.apk` builds, and installs seamlessly in-place without losing watch data.
 

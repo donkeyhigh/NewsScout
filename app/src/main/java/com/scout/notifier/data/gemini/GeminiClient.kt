@@ -11,6 +11,7 @@ import com.scout.notifier.data.model.WatcherCheckResponse
 import com.scout.notifier.data.model.WatcherMode
 import com.scout.notifier.data.prefs.SettingsStore
 import com.scout.notifier.util.HashUtils
+import com.scout.notifier.voice.ScoutVoiceToolExecutor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -53,6 +54,12 @@ data class TokenUsage(
 
 data class ChatTurnResult(
     val reply: String,
+    val usage: TokenUsage
+)
+
+data class VoiceAssistantTurnResult(
+    val spokenReply: String,
+    val executedActions: List<String>,
     val usage: TokenUsage
 )
 
@@ -308,6 +315,161 @@ class GeminiClient(
         return ChatTurnResult(
             reply = rawResponse.text.trim(),
             usage = rawResponse.usage
+        )
+    }
+
+    /**
+     * Discovers `bidiGenerateContent`-capable Gemini Live models for this API key.
+     * Returns an empty list immediately if the key is scoped exclusively to Vertex AI Express
+     * (HTTP 400/401/403 on `generativelanguage.googleapis.com`), enabling instant zero-delay
+     * fallback to continuous hands-free Speech + Tool-Calling Voice mode.
+     */
+    suspend fun discoverLiveVoiceModels(): List<String> = withContext(Dispatchers.IO) {
+        val apiKey = settingsStore.getApiKey().trim()
+        if (apiKey.isBlank()) return@withContext emptyList()
+
+        val listReq = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+            .header("x-goog-api-key", apiKey)
+            .get()
+            .build()
+
+        runCatching {
+            httpClient.newCall(listReq).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext emptyList()
+                }
+                val body = resp.body?.string().orEmpty()
+                val discovered = GeminiModelCatalog.parseAndRankLiveVoiceModels(body)
+                (discovered + GeminiModelCatalog.FALLBACK_LIVE_VOICE_MODELS).distinct()
+            }
+        }.getOrDefault(GeminiModelCatalog.FALLBACK_LIVE_VOICE_MODELS)
+    }
+
+    /**
+     * Executes a full voice-assistant turn with live Scout tool calling (`create_watch`,
+     * `get_recent_findings`, `list_watches`, `set_watch_active`, etc.) over standard HTTPS
+     * (supporting both Google AI Studio keys and `AQ.` Vertex AI Express keys).
+     */
+    suspend fun runVoiceAssistantTurn(
+        conversation: List<ChatMessage>,
+        toolExecutor: ScoutVoiceToolExecutor,
+        onToolAction: (String) -> Unit = {}
+    ): VoiceAssistantTurnResult = withContext(Dispatchers.IO) {
+        require(conversation.isNotEmpty()) { "Voice conversation cannot be empty." }
+        val settings = settingsStore.getSnapshot()
+        val targetModel = settings.preferredModel
+
+        val workingContents = ArrayList<JsonObject>()
+        for (msg in conversation.takeLast(16)) {
+            workingContents += buildJsonObject {
+                put("role", if (msg.role == ChatMessage.ROLE_MODEL) "model" else "user")
+                putJsonArray("parts") {
+                    add(buildJsonObject { put("text", msg.text) })
+                }
+            }
+        }
+
+        val executedChips = ArrayList<String>()
+        var accumulatedUsage = TokenUsage()
+        var finalSpokenText = ""
+
+        for (round in 0 until 4) {
+            val payload = buildJsonObject {
+                putJsonObject("systemInstruction") {
+                    putJsonArray("parts") {
+                        add(buildJsonObject { put("text", ScoutVoiceToolExecutor.LIVE_VOICE_SYSTEM_PROMPT) })
+                    }
+                }
+                put("contents", JsonArray(workingContents))
+                put("tools", ScoutVoiceToolExecutor.buildToolsJsonArray())
+                putJsonObject("generationConfig") {
+                    put("temperature", 0.35)
+                    put("maxOutputTokens", 380)
+                }
+            }
+
+            val root = executeGenerateContentJsonRoot(
+                model = targetModel,
+                payload = payload
+            )
+
+            val usageObj = root["usageMetadata"]?.jsonObject
+            val pTok = usageObj?.get("promptTokenCount")?.jsonPrimitive?.intOrNull ?: 0
+            val cTok = usageObj?.get("candidatesTokenCount")?.jsonPrimitive?.intOrNull ?: 0
+            val tTok = usageObj?.get("totalTokenCount")?.jsonPrimitive?.intOrNull ?: (pTok + cTok)
+            accumulatedUsage += TokenUsage(pTok, cTok, tTok)
+
+            val firstCandidate = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+                ?: break
+            val modelContentObj = firstCandidate["content"]?.jsonObject ?: break
+            val parts = modelContentObj["parts"]?.jsonArray.orEmpty()
+
+            val functionCallParts = parts.mapNotNull { it.jsonObject["functionCall"]?.jsonObject }
+            val textChunks = parts.mapNotNull { partObj ->
+                val isThought = partObj.jsonObject["thought"]?.jsonPrimitive?.contentOrNull == "true" ||
+                    partObj.jsonObject["thought"]?.toString() == "true"
+                if (isThought) null else partObj.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+            }
+
+            if (functionCallParts.isEmpty()) {
+                finalSpokenText = textChunks.joinToString(" ").trim()
+                break
+            }
+
+            // Preserve modelContentObj verbatim so Gemini 3.x thoughtSignature fields remain intact
+            workingContents += modelContentObj
+
+            val responseParts = ArrayList<JsonObject>()
+            for (fnCall in functionCallParts) {
+                val fnName = fnCall["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val fnArgs = fnCall["args"]?.jsonObject ?: buildJsonObject {}
+                val execResult = toolExecutor.executeTool(
+                    name = fnName,
+                    args = fnArgs,
+                    recentTranscript = conversation
+                )
+                execResult.actionSummaryChip?.let { chip ->
+                    executedChips += chip
+                    onToolAction(chip)
+                }
+                responseParts += buildJsonObject {
+                    putJsonObject("functionResponse") {
+                        put("name", fnName)
+                        putJsonObject("response") {
+                            put("result", execResult.responseJson)
+                        }
+                    }
+                }
+            }
+
+            workingContents += buildJsonObject {
+                put("role", "user")
+                put("parts", JsonArray(responseParts))
+            }
+        }
+
+        if (accumulatedUsage.totalTokens > 0) {
+            settingsStore.recordTokenUsage(
+                promptTokens = accumulatedUsage.promptTokens,
+                candidateTokens = accumulatedUsage.candidateTokens,
+                totalTokens = accumulatedUsage.totalTokens,
+                incrementCheckCount = false
+            )
+        }
+
+        if (finalSpokenText.isBlank()) {
+            finalSpokenText = if (executedChips.isNotEmpty()) {
+                executedChips.last()
+            } else {
+                "Done."
+            }
+        }
+
+        VoiceAssistantTurnResult(
+            spokenReply = finalSpokenText,
+            executedActions = executedChips,
+            usage = accumulatedUsage
         )
     }
 
@@ -1000,7 +1162,20 @@ class GeminiClient(
         model: String,
         payload: JsonObject,
         allowModelFailover: Boolean = true
-    ): RawGeminiResponse = withContext(Dispatchers.IO) {
+    ): RawGeminiResponse {
+        val root = executeGenerateContentJsonRoot(
+            model = model,
+            payload = payload,
+            allowModelFailover = allowModelFailover
+        )
+        return parseRawGeminiRoot(root)
+    }
+
+    private suspend fun executeGenerateContentJsonRoot(
+        model: String,
+        payload: JsonObject,
+        allowModelFailover: Boolean = true
+    ): JsonObject = withContext(Dispatchers.IO) {
         val apiKey = settingsStore.getApiKey()
         if (apiKey.isBlank()) {
             throw GeminiApiException("Missing Gemini API key. Add your API key in Scout Settings.")
@@ -1092,11 +1267,10 @@ class GeminiClient(
             throw GeminiApiException(friendlyMessage, statusCode = outcome.statusCode)
         }
 
-        parseRawGeminiSuccess(outcome.rawBody)
+        json.parseToJsonElement(outcome.rawBody).jsonObject
     }
 
-    private fun parseRawGeminiSuccess(rawBody: String): RawGeminiResponse {
-        val root = json.parseToJsonElement(rawBody).jsonObject
+    private fun parseRawGeminiRoot(root: JsonObject): RawGeminiResponse {
         val candidates = root["candidates"]?.jsonArray
         if (candidates.isNullOrEmpty()) {
             val blockReason = root["promptFeedback"]

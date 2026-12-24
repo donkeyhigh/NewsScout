@@ -6,6 +6,10 @@ import com.scout.notifier.data.gemini.WebSearchRetriever
 import com.scout.notifier.data.prefs.AppSettings
 import com.scout.notifier.update.AppUpdateManager
 import com.scout.notifier.util.HashUtils
+import com.scout.notifier.voice.ScoutVoiceSessionManager
+import com.scout.notifier.voice.ScoutVoiceToolExecutor
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -233,5 +237,53 @@ class CoreLogicTest {
                 release = semverOnly
             )
         )
+    }
+
+    @Test
+    fun `Live voice catalog discovery, locale detection, and tool schema validation`() {
+        val sampleModelsJson = """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-3.5-flash-lite",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.0-flash-live-001",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-native-audio-preview-12-2025",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val liveModels = GeminiModelCatalog.parseAndRankLiveVoiceModels(sampleModelsJson)
+        assertEquals(2, liveModels.size)
+        assertEquals("gemini-2.5-flash-native-audio-preview-12-2025", liveModels.first())
+
+        assertEquals(
+            "nb-NO",
+            ScoutVoiceSessionManager.detectSpeechLocale("Jeg har opprettet overvåkningen for deg.").toLanguageTag()
+        )
+        assertEquals(
+            "en-US",
+            ScoutVoiceSessionManager.detectSpeechLocale("Created a new daily watch for GTA 6.").toLanguageTag()
+        )
+        assertEquals(
+            "Done! Check link now.",
+            ScoutVoiceSessionManager.sanitizeForTts("**Done!** Check https://example.com/a now.")
+        )
+
+        val pcmSilence = ByteArray(64)
+        assertEquals(0.03f, ScoutVoiceSessionManager.computePcm16RmsNormalized(pcmSilence, pcmSilence.size))
+
+        val declarations = ScoutVoiceToolExecutor.buildFunctionDeclarations()
+        assertEquals(8, declarations.size)
+        val firstToolObj = declarations[0].jsonObject
+        assertNotNull(firstToolObj["parameters"]?.jsonObject?.get("properties"))
+        assertEquals(1, ScoutVoiceToolExecutor.buildToolsJsonArray().jsonArray.size)
     }
 }

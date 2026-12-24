@@ -18,6 +18,7 @@ import com.scout.notifier.di.AppContainer
 import com.scout.notifier.update.ReleaseUpdateInfo
 import com.scout.notifier.util.ApiKeyExtractor
 import com.scout.notifier.ui.util.UiFormatters
+import com.scout.notifier.voice.VoiceSessionUiState
 import com.scout.notifier.worker.WorkScheduler
 import java.io.File
 import kotlinx.coroutines.delay
@@ -101,6 +102,9 @@ class ScoutViewModel(
     private val geminiClient = container.geminiClient
     private val checkEngine = container.checkEngine
     private val appUpdateManager = container.appUpdateManager
+    private val voiceSessionManager = container.voiceSessionManager
+
+    val voiceState: StateFlow<VoiceSessionUiState> = voiceSessionManager.state
 
     val settings: StateFlow<AppSettings> = settingsStore.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -1113,6 +1117,63 @@ class ScoutViewModel(
             }
             _snackbarEvents.tryEmit(msg)
         }
+    }
+
+    // --- Live Voice Conversation (Gemini Live WebSocket + Native Voice Fallback) ---
+
+    fun startVoiceConversation() {
+        voiceSessionManager.startSession(
+            onMissingApiKey = {
+                openApiKeyOnboardingDialog()
+                _snackbarEvents.tryEmit("Connect your Gemini API key first to start Live Voice")
+            }
+        )
+    }
+
+    fun stopVoiceConversation() {
+        voiceSessionManager.stopSession()
+    }
+
+    fun toggleVoiceMute() {
+        voiceSessionManager.toggleMute()
+    }
+
+    fun onVoiceOrbTapped() {
+        voiceSessionManager.onOrbTapped()
+    }
+
+    fun saveWatchFromVoiceTranscript() {
+        val snapshot = voiceState.value
+        if (snapshot.transcript.isEmpty() || snapshot.isSavingManualWatch) return
+
+        voiceSessionManager.markSavingManualWatch(true)
+        viewModelScope.launch {
+            runCatching {
+                val compiled = geminiClient.compileWatcherFromConversation(snapshot.transcript)
+                val newId = repository.createWatcherFromCompiledSpec(
+                    spec = compiled.spec,
+                    conversation = snapshot.transcript
+                )
+                if (!settings.value.globalPause) {
+                    WorkScheduler.schedulePeriodicWatcherSweep(appContext)
+                    WorkScheduler.triggerImmediateCheck(appContext, newId, forceManual = false)
+                }
+                compiled.spec.title
+            }.onSuccess { title ->
+                voiceSessionManager.markSavingManualWatch(false)
+                voiceSessionManager.stopSession()
+                _homeSection.value = HomeSection.WATCHES
+                _snackbarEvents.tryEmit("Now watching: $title")
+            }.onFailure { err ->
+                voiceSessionManager.markSavingManualWatch(false)
+                _snackbarEvents.tryEmit(err.message ?: "Could not compile watch from voice session")
+            }
+        }
+    }
+
+    override fun onCleared() {
+        voiceSessionManager.stopSession()
+        super.onCleared()
     }
 
     class Factory(

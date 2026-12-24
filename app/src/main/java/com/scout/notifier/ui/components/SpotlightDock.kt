@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Sell
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -97,6 +98,7 @@ fun SpotlightDock(
     onTogglePresetDaily: () -> Unit,
     onTogglePresetConfirmedOnly: () -> Unit,
     onApplySuggestion: (String) -> Unit,
+    onStartVoiceConversation: () -> Unit,
     onToggleSectionFooter: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -145,6 +147,19 @@ fun SpotlightDock(
                     .padding(bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                PresetChip(
+                    label = "Live Voice",
+                    selected = true,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = ScoutCyanBright
+                        )
+                    },
+                    onClick = onStartVoiceConversation
+                )
                 PresetChip(
                     label = "Check daily",
                     selected = state.presetDaily,
@@ -293,9 +308,24 @@ fun SpotlightDock(
                     .size(38.dp)
                     .clip(CircleShape)
                     .background(
-                        if (canSubmitTurn) ScoutCyan else ScoutSurfaceElevated
+                        when {
+                            canSubmitTurn -> ScoutCyan
+                            state.draftInput.isEmpty() && !isBusy -> ScoutCyanContainer
+                            else -> ScoutSurfaceElevated
+                        }
                     )
-                    .clickable(enabled = canSubmitTurn) { onSendTurn() },
+                    .border(
+                        width = if (state.draftInput.isEmpty() && !isBusy) 1.dp else 0.dp,
+                        color = if (state.draftInput.isEmpty() && !isBusy) ScoutBorderActive else Color.Transparent,
+                        shape = CircleShape
+                    )
+                    .clickable(enabled = canSubmitTurn || (state.draftInput.isEmpty() && !isBusy)) {
+                        if (canSubmitTurn) {
+                            onSendTurn()
+                        } else {
+                            onStartVoiceConversation()
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 if (state.isSendingTurn) {
@@ -303,6 +333,13 @@ fun SpotlightDock(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
                         color = ScoutCyan
+                    )
+                } else if (state.draftInput.isEmpty()) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = "Start Live Voice conversation",
+                        tint = ScoutCyanBright,
+                        modifier = Modifier.size(20.dp)
                     )
                 } else {
                     Icon(

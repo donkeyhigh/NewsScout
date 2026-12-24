@@ -1,5 +1,9 @@
 package com.scout.notifier.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -73,6 +77,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.scout.notifier.BuildConfig
 import com.scout.notifier.R
 import com.scout.notifier.data.db.AlertWithWatcher
@@ -129,6 +134,26 @@ fun HomeScreen(
     val apiKeyOnboarding by viewModel.apiKeyOnboarding.collectAsState()
     val appUpdate by viewModel.appUpdate.collectAsState()
 
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.startVoiceConversation()
+        }
+    }
+
+    val requestAndStartVoice: () -> Unit = {
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            viewModel.startVoiceConversation()
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     val activeWatchCount = remember(allWatchers) { allWatchers.count { it.isActive } }
     var pendingDeleteWatcher by remember { mutableStateOf<WatcherEntity?>(null) }
 
@@ -179,6 +204,7 @@ fun HomeScreen(
                 onTogglePresetDaily = viewModel::toggleSpotlightPresetDaily,
                 onTogglePresetConfirmedOnly = viewModel::toggleSpotlightPresetConfirmedOnly,
                 onApplySuggestion = viewModel::applyPromptSuggestion,
+                onStartVoiceConversation = requestAndStartVoice,
                 onToggleSectionFooter = {
                     viewModel.setHomeSection(
                         if (section == HomeSection.FINDINGS) HomeSection.WATCHES else HomeSection.FINDINGS

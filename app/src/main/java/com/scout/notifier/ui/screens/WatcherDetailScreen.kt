@@ -1,5 +1,9 @@
 package com.scout.notifier.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -40,6 +44,7 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
@@ -84,6 +89,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.scout.notifier.data.db.AlertEntity
 import com.scout.notifier.data.db.CheckLogEntity
 import com.scout.notifier.data.db.WatcherEntity
@@ -147,6 +153,14 @@ fun WatcherDetailScreen(
     var showEditDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.startVoiceConversation()
+        }
+    }
+
     val currentWatcher = watcher
 
     Scaffold(
@@ -185,7 +199,18 @@ fun WatcherDetailScreen(
                         viewModel.setWatcherActive(currentWatcher.id, !currentWatcher.isActive)
                     },
                     onDeleteClick = { showDeleteConfirm = true },
-                    onCheckNow = { viewModel.checkWatcherNow(currentWatcher.id) }
+                    onCheckNow = { viewModel.checkWatcherNow(currentWatcher.id) },
+                    onStartVoice = {
+                        val hasMic = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasMic) {
+                            viewModel.startVoiceConversation()
+                        } else {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
                 )
             }
         }
@@ -1058,7 +1083,8 @@ private fun DetailCommandDock(
     onSendCommand: () -> Unit,
     onTogglePause: () -> Unit,
     onDeleteClick: () -> Unit,
-    onCheckNow: () -> Unit
+    onCheckNow: () -> Unit,
+    onStartVoice: () -> Unit
 ) {
     val canSend = commandDraft.isNotBlank() && !isRefining
     val barShape = RoundedCornerShape(24.dp)
@@ -1141,8 +1167,21 @@ private fun DetailCommandDock(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(CircleShape)
-                    .background(if (canSend) ScoutCyan else ScoutSurfaceElevated)
-                    .clickable(enabled = canSend) { onSendCommand() },
+                    .background(
+                        when {
+                            canSend -> ScoutCyan
+                            commandDraft.isEmpty() && !isRefining -> ScoutCyanContainer
+                            else -> ScoutSurfaceElevated
+                        }
+                    )
+                    .border(
+                        width = if (commandDraft.isEmpty() && !isRefining) 1.dp else 0.dp,
+                        color = if (commandDraft.isEmpty() && !isRefining) ScoutBorderActive else Color.Transparent,
+                        shape = CircleShape
+                    )
+                    .clickable(enabled = canSend || (commandDraft.isEmpty() && !isRefining)) {
+                        if (canSend) onSendCommand() else onStartVoice()
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 if (isRefining) {
@@ -1150,6 +1189,13 @@ private fun DetailCommandDock(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
                         color = ScoutCyan
+                    )
+                } else if (commandDraft.isEmpty()) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = "Start Live Voice",
+                        tint = ScoutCyanBright,
+                        modifier = Modifier.size(18.dp)
                     )
                 } else {
                     Icon(
