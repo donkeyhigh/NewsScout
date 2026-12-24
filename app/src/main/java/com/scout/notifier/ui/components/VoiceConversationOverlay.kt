@@ -98,7 +98,7 @@ fun VoiceConversationOverlay(
 ) {
     BackHandler(onBack = onEndSession)
 
-    val canManualSaveWatch = state.transcript.isNotEmpty() &&
+    val canManualSaveWatch = (state.transcript.isNotEmpty() || state.liveUserCaption.isNotBlank()) &&
         !state.hasCreatedWatchInSession &&
         !state.isSavingManualWatch
 

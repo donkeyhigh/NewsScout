@@ -10,8 +10,13 @@ import com.scout.notifier.data.prefs.AppSettings
 import com.scout.notifier.rss.ScoutRssManager
 import com.scout.notifier.update.AppUpdateManager
 import com.scout.notifier.util.HashUtils
+import com.scout.notifier.voice.GeminiLiveWireProtocol
+import com.scout.notifier.voice.PcmWavEncoder
 import com.scout.notifier.voice.ScoutVoiceSessionManager
 import com.scout.notifier.voice.ScoutVoiceToolExecutor
+import com.scout.notifier.voice.VoiceTurnVadTracker
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.jsoup.Jsoup
@@ -361,5 +366,82 @@ class CoreLogicTest {
         assertTrue(opmlXml.contains("<opml version=\"2.0\">"))
         assertTrue(opmlXml.contains("xmlUrl=\"https://gist.githubusercontent.com/donkeyhigh/abc123def456/raw/scout-ai-findings.xml\""))
         assertTrue(opmlXml.contains("xmlUrl=\"https://gist.githubusercontent.com/donkeyhigh/abc123def456/raw/scout-watcher-5.xml\""))
+    }
+
+    @Test
+    fun `VoiceTurnVadTracker commits turn after speech followed by trailing silence and ignores pure silence`() {
+        val tracker = VoiceTurnVadTracker(
+            silenceCommitThresholdMs = 1_000L,
+            minSpeechFramesToArm = 3
+        )
+
+        val quietChunk = ByteArray(3_200) // 100ms of zero-amplitude PCM
+        repeat(15) {
+            assertFalse(tracker.processPcmFrame(quietChunk, quietChunk.size, frameDurationMs = 100L))
+        }
+        assertFalse(tracker.hasCapturedSpeech)
+
+        // Simulate 400ms (4 chunks) of clear spoken voice (~25% full-scale 16-bit PCM)
+        val speechChunk = ByteArray(3_200).also { bytes ->
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until 1_600) {
+                val sample = if (i % 2 == 0) 8_000.toShort() else (-8_000).toShort()
+                buf.putShort(sample)
+            }
+        }
+        repeat(4) {
+            assertFalse(tracker.processPcmFrame(speechChunk, speechChunk.size, frameDurationMs = 100L))
+        }
+        assertTrue(tracker.hasCapturedSpeech)
+
+        // Brief 400ms mid-sentence pause followed by another word resets silence timer
+        repeat(4) {
+            assertFalse(tracker.processPcmFrame(quietChunk, quietChunk.size, frameDurationMs = 100L))
+        }
+        assertFalse(tracker.processPcmFrame(speechChunk, speechChunk.size, frameDurationMs = 100L))
+
+        // Now user finishes speaking: 900ms of silence should not fire yet, 1000ms (10th frame) MUST fire!
+        repeat(9) {
+            assertFalse(tracker.processPcmFrame(quietChunk, quietChunk.size, frameDurationMs = 100L))
+        }
+        assertTrue(tracker.processPcmFrame(quietChunk, quietChunk.size, frameDurationMs = 100L))
+        assertTrue(tracker.isTurnCommitted)
+
+        // Resetting for next turn clears state cleanly
+        tracker.resetForNextTurn()
+        assertFalse(tracker.hasCapturedSpeech)
+        assertFalse(tracker.isTurnCommitted)
+    }
+
+    @Test
+    fun `GeminiLiveWireProtocol uses modern realtimeInput audio schema and PcmWavEncoder writes valid RIFF header`() {
+        val audioFrame = GeminiLiveWireProtocol.buildRealtimeAudioFrame("AAAA", sampleRate = 16_000)
+        assertTrue(audioFrame.contains("\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"AAAA\"}"))
+        assertFalse(audioFrame.contains("mediaChunks"))
+
+        val endFrame = GeminiLiveWireProtocol.buildAudioStreamEndFrame()
+        assertEquals("{\"realtimeInput\":{\"audioStreamEnd\":true}}", endFrame)
+
+        val setupJson = GeminiLiveWireProtocol.buildSetupJson(
+            modelId = "gemini-2.5-flash-native-audio-preview-12-2025",
+            includeTranscriptions = true,
+            includeVadConfig = true
+        ).toString()
+        assertTrue(setupJson.contains("\"realtimeInputConfig\""))
+        assertTrue(setupJson.contains("\"END_SENSITIVITY_HIGH\""))
+
+        val rawPcm = ByteArray(640) { (it % 127).toByte() }
+        val wav = PcmWavEncoder.encodePcm16MonoToWav(rawPcm, sampleRate = 16_000)
+        assertEquals(44 + 640, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+        assertEquals("data", String(wav, 36, 4, Charsets.US_ASCII))
+        val encodedDataSize = ByteBuffer.wrap(wav, 40, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        assertEquals(640, encodedDataSize)
+
+        assertEquals(
+            "Hei! Overvåkning opprettet.",
+            ScoutVoiceSessionManager.sanitizeForTts("<ctrl46>Hei! **Overvåkning** opprettet.")
+        )
     }
 }

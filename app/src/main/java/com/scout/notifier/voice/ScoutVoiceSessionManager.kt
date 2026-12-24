@@ -28,6 +28,16 @@ import com.scout.notifier.data.gemini.GeminiClient
 import com.scout.notifier.data.model.ChatMessage
 import com.scout.notifier.data.prefs.SettingsStore
 import com.scout.notifier.data.repository.ScoutRepository
+import java.io.ByteArrayOutputStream
+import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.sqrt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,16 +57,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -64,15 +71,6 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
-import java.net.URLEncoder
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.sqrt
 
 enum class VoiceEngineMode {
     GEMINI_LIVE_WS,
@@ -105,10 +103,26 @@ data class VoiceSessionUiState(
     val isSavingManualWatch: Boolean = false
 )
 
-private data class PcmChunk(
-    val generation: Int,
-    val bytes: ByteArray
+data class PendingVoiceCapture(
+    val unansweredText: String?,
+    val unansweredWavBytes: ByteArray?,
+    val transcript: List<ChatMessage>,
+    val hadToolActionInSession: Boolean,
+    val hasCreatedWatchInSession: Boolean
 )
+
+private sealed interface PlaybackEvent {
+    val generation: Int
+
+    data class Audio(
+        override val generation: Int,
+        val bytes: ByteArray
+    ) : PlaybackEvent
+
+    data class TurnFinished(
+        override val generation: Int
+    ) : PlaybackEvent
+}
 
 class ScoutVoiceSessionManager(
     private val appContext: Context,
@@ -122,7 +136,7 @@ class ScoutVoiceSessionManager(
         isLenient = true
     }
 
-    private val toolExecutor = ScoutVoiceToolExecutor(
+    val toolExecutor = ScoutVoiceToolExecutor(
         appContext = appContext,
         repository = repository,
         settingsStore = settingsStore
@@ -145,16 +159,19 @@ class ScoutVoiceSessionManager(
     private var connectJob: Job? = null
     private var micStreamJob: Job? = null
     private var playbackJob: Job? = null
+    private var liveTurnWatchdogJob: Job? = null
     private var ttsPulseJob: Job? = null
     private var nativeTurnJob: Job? = null
 
     private var activeWebSocket: WebSocket? = null
-    private var pcmPlaybackChannel: Channel<PcmChunk>? = null
+    private var pcmPlaybackChannel: Channel<PlaybackEvent>? = null
     private var activeAudioTrack: AudioTrack? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var isTtsReady = false
+    private var pendingTtsUtterance: String? = null
+    private var lastNativePartialSpeech: String = ""
 
     private var previousAudioMode: Int? = null
     private var previousSpeakerphoneOn: Boolean? = null
@@ -162,6 +179,19 @@ class ScoutVoiceSessionManager(
 
     private val userCaptionAccumulator = StringBuilder()
     private val modelCaptionAccumulator = StringBuilder()
+
+    private val turnAudioLock = Any()
+    private val turnPcmBuffer = ByteArrayOutputStream(64_000)
+    private val vadTracker = VoiceTurnVadTracker(
+        silenceCommitThresholdMs = 1_050L,
+        minSpeechFramesToArm = 3
+    )
+
+    @Volatile
+    private var hadToolActionInSession: Boolean = false
+
+    @Volatile
+    private var sawAudioInCurrentLiveServerTurn: Boolean = false
 
     fun hasMicPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
@@ -189,8 +219,13 @@ class ScoutVoiceSessionManager(
 
         if (sessionActive.get()) return
         sessionActive.set(true)
-        userCaptionAccumulator.clear()
-        modelCaptionAccumulator.clear()
+        hadToolActionInSession = false
+        sawAudioInCurrentLiveServerTurn = false
+        pendingTtsUtterance = null
+        lastNativePartialSpeech = ""
+        synchronized(userCaptionAccumulator) { userCaptionAccumulator.clear() }
+        synchronized(modelCaptionAccumulator) { modelCaptionAccumulator.clear() }
+        clearCapturedTurnBuffer()
 
         _state.value = VoiceSessionUiState(
             isOverlayVisible = true,
@@ -208,11 +243,46 @@ class ScoutVoiceSessionManager(
     }
 
     fun stopSession() {
+        stopSessionAndExtractPendingCapture()
+    }
+
+    /**
+     * Ends the live audio session immediately while preserving any unanswered spoken utterance
+     * (caption text or 16 kHz PCM audio) so Scout can still execute the user's request on exit.
+     */
+    fun stopSessionAndExtractPendingCapture(): PendingVoiceCapture {
+        val snapshot = _state.value
+        val bufferedCaption = synchronized(userCaptionAccumulator) {
+            userCaptionAccumulator.toString().trim()
+        }
+        val effectiveUnansweredText = listOf(
+            bufferedCaption,
+            snapshot.liveUserCaption.trim(),
+            lastNativePartialSpeech.trim()
+        ).firstOrNull { it.isNotEmpty() }
+
+        val rawUnansweredPcm = extractCapturedSpeechPcmIfValid()
+        val unansweredWav = if (effectiveUnansweredText.isNullOrBlank() && rawUnansweredPcm != null) {
+            PcmWavEncoder.encodePcm16MonoToWav(rawUnansweredPcm)
+        } else {
+            null
+        }
+
+        val capture = PendingVoiceCapture(
+            unansweredText = effectiveUnansweredText,
+            unansweredWavBytes = unansweredWav,
+            transcript = snapshot.transcript,
+            hadToolActionInSession = hadToolActionInSession,
+            hasCreatedWatchInSession = snapshot.hasCreatedWatchInSession
+        )
+
         sessionActive.set(false)
         playbackGeneration.incrementAndGet()
 
         connectJob?.cancel()
         connectJob = null
+        liveTurnWatchdogJob?.cancel()
+        liveTurnWatchdogJob = null
         micStreamJob?.cancel()
         micStreamJob = null
         playbackJob?.cancel()
@@ -235,20 +305,38 @@ class ScoutVoiceSessionManager(
         }
         activeAudioTrack = null
 
+        pendingTtsUtterance = null
+        lastNativePartialSpeech = ""
         scope.launch(Dispatchers.Main.immediate) {
             tearDownNativeSpeechAndTts()
         }
 
         restoreAudioMode()
-        userCaptionAccumulator.clear()
-        modelCaptionAccumulator.clear()
+        synchronized(userCaptionAccumulator) { userCaptionAccumulator.clear() }
+        synchronized(modelCaptionAccumulator) { modelCaptionAccumulator.clear() }
+        clearCapturedTurnBuffer()
 
         _state.value = VoiceSessionUiState(isOverlayVisible = false)
+        return capture
     }
 
     fun toggleMute() {
         if (!sessionActive.get()) return
         val nextMuted = !_state.value.isMuted
+
+        if (nextMuted && _state.value.engineMode == VoiceEngineMode.GEMINI_LIVE_WS) {
+            val ws = activeWebSocket
+            val hasPendingSpeech = hasPendingUncommittedUserSpeech()
+            if (ws != null && hasPendingSpeech && _state.value.phase == VoicePhase.LISTENING) {
+                // Flush pending speech when user mutes after speaking
+                _state.update { it.copy(isMuted = true, audioLevel = 0f) }
+                commitLiveUserAudioTurn(ws, manualTrigger = true)
+                return
+            } else if (ws != null) {
+                runCatching { ws.send(GeminiLiveWireProtocol.buildAudioStreamEndFrame()) }
+            }
+        }
+
         _state.update { current ->
             current.copy(
                 isMuted = nextMuted,
@@ -261,7 +349,7 @@ class ScoutVoiceSessionManager(
                 statusText = if (nextMuted) {
                     "Microphone muted — tap Unmute to continue"
                 } else {
-                    "Listening..."
+                    "Listening — pause briefly when done or tap orb to send"
                 }
             )
         }
@@ -269,7 +357,7 @@ class ScoutVoiceSessionManager(
         if (_state.value.engineMode == VoiceEngineMode.NATIVE_SPEECH_FALLBACK) {
             scope.launch(Dispatchers.Main.immediate) {
                 if (nextMuted) {
-                    runCatching { speechRecognizer?.cancel() }
+                    runCatching { speechRecognizer?.stopListening() }
                 } else if (textToSpeech?.isSpeaking != true && nativeTurnJob?.isActive != true) {
                     startNativeListeningTurn()
                 }
@@ -278,8 +366,11 @@ class ScoutVoiceSessionManager(
     }
 
     /**
-     * Tapping the central Live Orb immediately interrupts Scout if speaking (barge-in)
-     * or un-mutes / re-arms listening.
+     * Tapping the central Live Orb:
+     * - If muted: unmutes microphone.
+     * - If Scout is speaking: interrupts playback immediately (barge-in).
+     * - If listening and user has spoken: immediately commits & sends the spoken turn.
+     * - If error / idle in fallback: restarts listening.
      */
     fun onOrbTapped() {
         if (!sessionActive.get()) return
@@ -290,14 +381,29 @@ class ScoutVoiceSessionManager(
 
         when (_state.value.engineMode) {
             VoiceEngineMode.GEMINI_LIVE_WS -> {
-                if (_state.value.phase == VoicePhase.SPEAKING) {
-                    interruptLivePlayback()
-                    _state.update {
-                        it.copy(
-                            phase = VoicePhase.LISTENING,
-                            statusText = "Interrupted — listening..."
-                        )
+                when (_state.value.phase) {
+                    VoicePhase.SPEAKING -> {
+                        interruptLivePlayback()
+                        clearCapturedTurnBuffer()
+                        _state.update {
+                            it.copy(
+                                phase = VoicePhase.LISTENING,
+                                statusText = "Interrupted — listening..."
+                            )
+                        }
                     }
+                    VoicePhase.LISTENING -> {
+                        val ws = activeWebSocket
+                        if (ws != null && hasPendingUncommittedUserSpeech()) {
+                            commitLiveUserAudioTurn(ws, manualTrigger = true)
+                        }
+                    }
+                    VoicePhase.ERROR -> {
+                        scope.launch {
+                            startNativeSpeechFallbackSession()
+                        }
+                    }
+                    else -> Unit
                 }
             }
             VoiceEngineMode.NATIVE_SPEECH_FALLBACK -> {
@@ -307,6 +413,11 @@ class ScoutVoiceSessionManager(
                         runCatching { textToSpeech?.stop() }
                         delay(120)
                         startNativeListeningTurn()
+                    } else if (_state.value.phase == VoicePhase.LISTENING && lastNativePartialSpeech.isNotBlank()) {
+                        val captured = lastNativePartialSpeech.trim()
+                        lastNativePartialSpeech = ""
+                        runCatching { speechRecognizer?.cancel() }
+                        processNativeSpokenUserTurn(captured)
                     } else if (_state.value.phase != VoicePhase.THINKING) {
                         startNativeListeningTurn()
                     }
@@ -317,6 +428,50 @@ class ScoutVoiceSessionManager(
 
     fun markSavingManualWatch(saving: Boolean) {
         _state.update { it.copy(isSavingManualWatch = saving) }
+    }
+
+    private fun clearCapturedTurnBuffer() {
+        synchronized(turnAudioLock) {
+            turnPcmBuffer.reset()
+            vadTracker.resetForNextTurn()
+        }
+    }
+
+    private fun hasPendingUncommittedUserSpeech(): Boolean {
+        val hasCaption = synchronized(userCaptionAccumulator) {
+            userCaptionAccumulator.isNotEmpty()
+        } || _state.value.liveUserCaption.isNotBlank()
+        val hasVadSpeech = synchronized(turnAudioLock) {
+            vadTracker.hasCapturedSpeech && turnPcmBuffer.size() >= MIN_MEANINGFUL_PCM_BYTES
+        }
+        return hasCaption || hasVadSpeech
+    }
+
+    private fun extractCapturedSpeechPcmIfValid(): ByteArray? {
+        synchronized(turnAudioLock) {
+            if (!vadTracker.hasCapturedSpeech || turnPcmBuffer.size() < MIN_MEANINGFUL_PCM_BYTES) {
+                return null
+            }
+            return turnPcmBuffer.toByteArray()
+        }
+    }
+
+    private fun takeAndResetCurrentTurnSpeech(): Pair<String, ByteArray?> {
+        val caption = synchronized(userCaptionAccumulator) {
+            userCaptionAccumulator.toString().trim().also { userCaptionAccumulator.clear() }
+        }.ifEmpty { _state.value.liveUserCaption.trim() }
+
+        val pcm = synchronized(turnAudioLock) {
+            val bytes = if (vadTracker.hasCapturedSpeech && turnPcmBuffer.size() >= MIN_MEANINGFUL_PCM_BYTES) {
+                turnPcmBuffer.toByteArray()
+            } else {
+                null
+            }
+            turnPcmBuffer.reset()
+            vadTracker.resetForNextTurn()
+            bytes
+        }
+        return caption to pcm
     }
 
     // =========================================================================
@@ -331,21 +486,28 @@ class ScoutVoiceSessionManager(
 
         for (modelId in candidateModels) {
             if (!sessionActive.get()) return false
-            // First try with live audio transcriptions enabled; if rejected with 1007 on an older model, retry plain
-            val connectedWithCaptions = attemptSingleLiveModelConnection(
-                apiKey = apiKey,
-                modelId = modelId,
-                includeTranscriptions = true
-            )
-            if (connectedWithCaptions) return true
+            // 1. Full modern setup (realtimeInputConfig VAD + live transcriptions)
+            if (attemptSingleLiveModelConnection(
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    includeTranscriptions = true,
+                    includeVadConfig = true
+                )
+            ) {
+                return true
+            }
 
             if (!sessionActive.get()) return false
-            val connectedPlain = attemptSingleLiveModelConnection(
-                apiKey = apiKey,
-                modelId = modelId,
-                includeTranscriptions = false
-            )
-            if (connectedPlain) return true
+            // 2. Fallback setup without optional transcriptions/VAD block for older live models
+            if (attemptSingleLiveModelConnection(
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    includeTranscriptions = false,
+                    includeVadConfig = false
+                )
+            ) {
+                return true
+            }
         }
         return false
     }
@@ -353,12 +515,13 @@ class ScoutVoiceSessionManager(
     private suspend fun attemptSingleLiveModelConnection(
         apiKey: String,
         modelId: String,
-        includeTranscriptions: Boolean
+        includeTranscriptions: Boolean,
+        includeVadConfig: Boolean
     ): Boolean = withContext(Dispatchers.IO) {
         val handshake = CompletableDeferred<Boolean>()
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
         val wsUrl =
-            "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
 
         val request = Request.Builder()
             .url(wsUrl)
@@ -371,9 +534,10 @@ class ScoutVoiceSessionManager(
                     handshake.complete(false)
                     return
                 }
-                val setupPayload = buildLiveSetupJson(
+                val setupPayload = GeminiLiveWireProtocol.buildSetupJson(
                     modelId = modelId,
-                    includeTranscriptions = includeTranscriptions
+                    includeTranscriptions = includeTranscriptions,
+                    includeVadConfig = includeVadConfig
                 )
                 webSocket.send(setupPayload.toString())
             }
@@ -387,7 +551,15 @@ class ScoutVoiceSessionManager(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(code, reason)
+                runCatching { webSocket.close(code, reason) }
+                if (!handshake.isCompleted) {
+                    handshake.complete(false)
+                } else if (sessionActive.get() && webSocket === activeWebSocket) {
+                    handleUnexpectedLiveDisconnect(reason)
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!handshake.isCompleted) {
                     handshake.complete(false)
                 } else if (sessionActive.get() && webSocket === activeWebSocket) {
@@ -412,6 +584,8 @@ class ScoutVoiceSessionManager(
         }
 
         activeWebSocket = ws
+        sawAudioInCurrentLiveServerTurn = false
+        clearCapturedTurnBuffer()
         configureVoiceCommunicationAudioMode()
         startLivePcmPlaybackWorker()
         startLiveMicCaptureWorker(ws)
@@ -421,31 +595,45 @@ class ScoutVoiceSessionManager(
                 engineMode = VoiceEngineMode.GEMINI_LIVE_WS,
                 activeModelLabel = modelId,
                 phase = if (it.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING,
-                statusText = "Gemini Live connected — speak naturally (Norwegian or English)"
+                statusText = "Gemini Live connected — speak naturally, then pause briefly"
             )
         }
         true
     }
 
-    private fun buildLiveSetupJson(
-        modelId: String,
-        includeTranscriptions: Boolean
-    ): JsonObject = buildJsonObject {
-        putJsonObject("setup") {
-            put("model", "models/${modelId.removePrefix("models/")}")
-            putJsonObject("generationConfig") {
-                put("responseModalities", JsonArray(listOf(JsonPrimitive("AUDIO"))))
+    private fun commitLiveUserAudioTurn(
+        webSocket: WebSocket,
+        manualTrigger: Boolean = false
+    ) {
+        if (!sessionActive.get()) return
+        synchronized(turnAudioLock) {
+            if (!manualTrigger && !vadTracker.isTurnCommitted) {
+                vadTracker.markCommittedManually()
             }
-            putJsonObject("systemInstruction") {
-                putJsonArray("parts") {
-                    add(buildJsonObject { put("text", ScoutVoiceToolExecutor.LIVE_VOICE_SYSTEM_PROMPT) })
-                }
+        }
+
+        runCatching {
+            webSocket.send(GeminiLiveWireProtocol.buildAudioStreamEndFrame())
+        }
+
+        _state.update { current ->
+            if (current.phase == VoicePhase.SPEAKING) current
+            else current.copy(
+                phase = VoicePhase.THINKING,
+                audioLevel = 0.14f,
+                statusText = "Scout is thinking..."
+            )
+        }
+
+        liveTurnWatchdogJob?.cancel()
+        liveTurnWatchdogJob = scope.launch {
+            delay(LIVE_RESPONSE_WATCHDOG_MS)
+            if (sessionActive.get() &&
+                _state.value.engineMode == VoiceEngineMode.GEMINI_LIVE_WS &&
+                _state.value.phase == VoicePhase.THINKING
+            ) {
+                handleUnexpectedLiveDisconnect("Live audio turn timed out — completing via Scout Voice")
             }
-            if (includeTranscriptions) {
-                putJsonObject("inputAudioTranscription") {}
-                putJsonObject("outputAudioTranscription") {}
-            }
-            put("tools", ScoutVoiceToolExecutor.buildToolsJsonArray())
         }
     }
 
@@ -461,9 +649,13 @@ class ScoutVoiceSessionManager(
             return
         }
 
-        if (root.containsKey("error")) {
+        if (root.containsKey("error") || root.containsKey("goAway")) {
             if (!handshake.isCompleted) {
                 handshake.complete(false)
+            } else if (sessionActive.get() && webSocket === activeWebSocket) {
+                val errMsg = root["error"]?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull
+                    ?: "Live stream closed by server"
+                handleUnexpectedLiveDisconnect(errMsg)
             }
             return
         }
@@ -471,8 +663,11 @@ class ScoutVoiceSessionManager(
         root["serverContent"]?.jsonObject?.let { serverContent ->
             val wasInterrupted = serverContent["interrupted"]?.jsonPrimitive?.booleanOrNull == true
             if (wasInterrupted) {
+                liveTurnWatchdogJob?.cancel()
+                sawAudioInCurrentLiveServerTurn = false
                 interruptLivePlayback()
                 commitPendingCaptionsToTranscript()
+                clearCapturedTurnBuffer()
                 _state.update {
                     it.copy(
                         phase = if (it.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING,
@@ -484,9 +679,13 @@ class ScoutVoiceSessionManager(
             val inputTranscriptObj = serverContent["inputTranscription"]?.jsonObject
                 ?: serverContent["inputAudioTranscription"]?.jsonObject
             inputTranscriptObj?.get("text")?.jsonPrimitive?.contentOrNull?.let { chunk ->
-                if (chunk.isNotEmpty()) {
+                val cleanedChunk = stripControlTokens(chunk)
+                if (cleanedChunk.isNotEmpty()) {
+                    synchronized(turnAudioLock) {
+                        vadTracker.onServerInputCaptionObserved()
+                    }
                     synchronized(userCaptionAccumulator) {
-                        userCaptionAccumulator.append(chunk)
+                        userCaptionAccumulator.append(cleanedChunk)
                         val textNow = userCaptionAccumulator.toString().trim()
                         _state.update { it.copy(liveUserCaption = textNow) }
                     }
@@ -496,9 +695,12 @@ class ScoutVoiceSessionManager(
             val outputTranscriptObj = serverContent["outputTranscription"]?.jsonObject
                 ?: serverContent["outputAudioTranscription"]?.jsonObject
             outputTranscriptObj?.get("text")?.jsonPrimitive?.contentOrNull?.let { chunk ->
-                if (chunk.isNotEmpty()) {
+                val cleanedChunk = stripControlTokens(chunk)
+                if (cleanedChunk.isNotEmpty()) {
+                    liveTurnWatchdogJob?.cancel()
+                    clearCapturedTurnBuffer()
                     synchronized(modelCaptionAccumulator) {
-                        modelCaptionAccumulator.append(chunk)
+                        modelCaptionAccumulator.append(cleanedChunk)
                         val textNow = modelCaptionAccumulator.toString().trim()
                         _state.update { it.copy(liveModelCaption = textNow) }
                     }
@@ -516,15 +718,23 @@ class ScoutVoiceSessionManager(
                     if (mime.startsWith("audio/pcm") && b64.isNotEmpty()) {
                         val pcmBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
                         if (pcmBytes != null && pcmBytes.isNotEmpty()) {
-                            pcmPlaybackChannel?.trySend(PcmChunk(generation = gen, bytes = pcmBytes))
+                            liveTurnWatchdogJob?.cancel()
+                            clearCapturedTurnBuffer()
+                            sawAudioInCurrentLiveServerTurn = true
+                            pcmPlaybackChannel?.trySend(
+                                PlaybackEvent.Audio(generation = gen, bytes = pcmBytes)
+                            )
                         }
                     }
                 } else if (outputTranscriptObj == null) {
                     val isThought = part["thought"]?.toString() == "true"
                     val partText = if (isThought) null else part["text"]?.jsonPrimitive?.contentOrNull
-                    if (!partText.isNullOrBlank()) {
+                    val cleanedPart = partText?.let(::stripControlTokens).orEmpty()
+                    if (cleanedPart.isNotBlank()) {
+                        liveTurnWatchdogJob?.cancel()
+                        clearCapturedTurnBuffer()
                         synchronized(modelCaptionAccumulator) {
-                            modelCaptionAccumulator.append(partText)
+                            modelCaptionAccumulator.append(cleanedPart)
                             _state.update {
                                 it.copy(liveModelCaption = modelCaptionAccumulator.toString().trim())
                             }
@@ -533,28 +743,45 @@ class ScoutVoiceSessionManager(
                 }
             }
 
-            val turnComplete = serverContent["turnComplete"]?.jsonPrimitive?.booleanOrNull == true
-            if (turnComplete) {
+            val turnComplete = serverContent["turnComplete"]?.jsonPrimitive?.booleanOrNull == true ||
+                serverContent["generationComplete"]?.jsonPrimitive?.booleanOrNull == true
+            if (turnComplete && serverContent["turnComplete"]?.jsonPrimitive?.booleanOrNull == true) {
+                liveTurnWatchdogJob?.cancel()
                 commitPendingCaptionsToTranscript()
-                _state.update { current ->
-                    val nextPhase = if (current.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING
-                    current.copy(
-                        phase = nextPhase,
-                        audioLevel = 0.04f,
-                        statusText = if (current.isMuted) "Microphone muted" else "Listening..."
-                    )
+                clearCapturedTurnBuffer()
+
+                if (sawAudioInCurrentLiveServerTurn) {
+                    sawAudioInCurrentLiveServerTurn = false
+                    // Let playbackJob switch phase -> LISTENING after the final buffered PCM chunk plays out
+                    pcmPlaybackChannel?.trySend(PlaybackEvent.TurnFinished(generation = gen))
+                } else {
+                    _state.update { current ->
+                        val nextPhase = if (current.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING
+                        current.copy(
+                            phase = nextPhase,
+                            audioLevel = 0.04f,
+                            statusText = if (current.isMuted) {
+                                "Microphone muted"
+                            } else {
+                                "Listening — speak naturally"
+                            }
+                        )
+                    }
                 }
             }
         }
 
         root["toolCall"]?.jsonObject?.get("functionCalls")?.jsonArray?.let { calls ->
             if (calls.isNotEmpty()) {
+                liveTurnWatchdogJob?.cancel()
+                clearCapturedTurnBuffer()
                 handleLiveToolCalls(webSocket, calls)
             }
         }
     }
 
     private fun handleLiveToolCalls(webSocket: WebSocket, calls: JsonArray) {
+        hadToolActionInSession = true
         _state.update {
             it.copy(
                 phase = VoicePhase.THINKING,
@@ -600,6 +827,22 @@ class ScoutVoiceSessionManager(
             }
             if (sessionActive.get()) {
                 webSocket.send(toolResponsePayload.toString())
+                liveTurnWatchdogJob?.cancel()
+                liveTurnWatchdogJob = scope.launch {
+                    delay(5_000L)
+                    if (sessionActive.get() &&
+                        _state.value.engineMode == VoiceEngineMode.GEMINI_LIVE_WS &&
+                        _state.value.phase == VoicePhase.THINKING
+                    ) {
+                        _state.update { current ->
+                            current.copy(
+                                phase = if (current.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING,
+                                audioLevel = 0.04f,
+                                statusText = "Done — listening..."
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -638,6 +881,7 @@ class ScoutVoiceSessionManager(
 
     private fun interruptLivePlayback() {
         playbackGeneration.incrementAndGet()
+        sawAudioInCurrentLiveServerTurn = false
         runCatching {
             activeAudioTrack?.pause()
             activeAudioTrack?.flush()
@@ -646,7 +890,7 @@ class ScoutVoiceSessionManager(
     }
 
     private fun startLivePcmPlaybackWorker() {
-        val channel = Channel<PcmChunk>(capacity = Channel.UNLIMITED)
+        val channel = Channel<PlaybackEvent>(capacity = Channel.UNLIMITED)
         pcmPlaybackChannel = channel
 
         playbackJob = scope.launch(Dispatchers.IO) {
@@ -678,19 +922,42 @@ class ScoutVoiceSessionManager(
             track.play()
 
             try {
-                for (chunk in channel) {
+                for (event in channel) {
                     if (!isActive || !sessionActive.get()) break
-                    if (chunk.generation != playbackGeneration.get()) continue
+                    if (event.generation != playbackGeneration.get()) continue
 
-                    val rms = computePcm16RmsNormalized(chunk.bytes, chunk.bytes.size)
-                    _state.update { current ->
-                        current.copy(
-                            phase = VoicePhase.SPEAKING,
-                            audioLevel = (0.18f + rms * 0.82f).coerceIn(0.15f, 1f),
-                            statusText = "Scout is speaking — speak anytime or tap orb to interrupt"
-                        )
+                    when (event) {
+                        is PlaybackEvent.Audio -> {
+                            val rms = computePcm16RmsNormalized(event.bytes, event.bytes.size)
+                            _state.update { current ->
+                                current.copy(
+                                    phase = VoicePhase.SPEAKING,
+                                    audioLevel = (0.18f + rms * 0.82f).coerceIn(0.15f, 1f),
+                                    statusText = "Scout is speaking — tap orb anytime to interrupt"
+                                )
+                            }
+                            track.write(event.bytes, 0, event.bytes.size)
+                        }
+                        is PlaybackEvent.TurnFinished -> {
+                            // Brief cushion for AudioTrack hardware ring buffer to finish last ~120ms
+                            delay(140)
+                            if (event.generation == playbackGeneration.get() && sessionActive.get()) {
+                                clearCapturedTurnBuffer()
+                                _state.update { current ->
+                                    val nextPhase = if (current.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING
+                                    current.copy(
+                                        phase = nextPhase,
+                                        audioLevel = 0.04f,
+                                        statusText = if (current.isMuted) {
+                                            "Microphone muted"
+                                        } else {
+                                            "Listening — speak naturally"
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
-                    track.write(chunk.bytes, 0, chunk.bytes.size)
                 }
             } finally {
                 runCatching {
@@ -716,16 +983,8 @@ class ScoutVoiceSessionManager(
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(3_200)
 
-            val recorder = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                LIVE_INPUT_SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                recorder.release()
+            val recorder = createBestAudioRecord(minBuf * 2)
+            if (recorder == null) {
                 handleUnexpectedLiveDisconnect("AudioRecord unavailable")
                 return@launch
             }
@@ -755,20 +1014,51 @@ class ScoutVoiceSessionManager(
                     }
 
                     val snapshot = _state.value
-                    if (snapshot.isMuted) {
+                    // Pause upstream mic transmission while muted, while Scout is speaking, or while
+                    // waiting on a flushed THINKING turn (prevents room noise from cancelling VAD flush).
+                    if (snapshot.isMuted || snapshot.phase != VoicePhase.LISTENING) {
                         continue
                     }
 
-                    if (snapshot.phase == VoicePhase.LISTENING) {
-                        val micRms = computePcm16RmsNormalized(chunkBuffer, read)
-                        _state.update { it.copy(audioLevel = micRms) }
+                    val micRms = computePcm16RmsNormalized(chunkBuffer, read)
+                    val slice = if (read == chunkBuffer.size) chunkBuffer else chunkBuffer.copyOf(read)
+                    val frameDurationMs = ((read * 1000L) / (LIVE_INPUT_SAMPLE_RATE * 2)).coerceAtLeast(20L)
+
+                    val (hasActiveSpeech, shouldCommitTurn) = synchronized(turnAudioLock) {
+                        if (turnPcmBuffer.size() + slice.size <= MAX_TURN_PCM_BYTES) {
+                            turnPcmBuffer.write(slice)
+                        }
+                        val commit = vadTracker.processPcmFrame(
+                            pcmBytes = slice,
+                            byteCount = slice.size,
+                            frameDurationMs = frameDurationMs
+                        )
+                        vadTracker.hasCapturedSpeech to commit
                     }
 
-                    val slice = if (read == chunkBuffer.size) chunkBuffer else chunkBuffer.copyOf(read)
+                    _state.update { current ->
+                        if (current.phase != VoicePhase.LISTENING) current
+                        else current.copy(
+                            audioLevel = micRms,
+                            statusText = if (hasActiveSpeech) {
+                                "Hearing you — pause briefly when done (or tap orb to send)"
+                            } else {
+                                current.statusText
+                            }
+                        )
+                    }
+
                     val base64Audio = Base64.encodeToString(slice, Base64.NO_WRAP)
-                    val frame = """{"realtimeInput":{"mediaChunks":[{"mimeType":"audio/pcm;rate=16000","data":"$base64Audio"}]}}"""
+                    val frame = GeminiLiveWireProtocol.buildRealtimeAudioFrame(
+                        base64Pcm = base64Audio,
+                        sampleRate = LIVE_INPUT_SAMPLE_RATE
+                    )
                     if (!webSocket.send(frame)) {
                         break
+                    }
+
+                    if (shouldCommitTurn) {
+                        commitLiveUserAudioTurn(webSocket, manualTrigger = false)
                     }
                 }
             } finally {
@@ -782,18 +1072,59 @@ class ScoutVoiceSessionManager(
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun createBestAudioRecord(bufferSizeInBytes: Int): AudioRecord? {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (source in sources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    LIVE_INPUT_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSizeInBytes
+                )
+            }.getOrNull()
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                return candidate
+            }
+            runCatching { candidate?.release() }
+        }
+        return null
+    }
+
     private fun handleUnexpectedLiveDisconnect(reason: String?) {
         if (!sessionActive.get()) return
+        val (capturedCaption, capturedPcm) = takeAndResetCurrentTurnSpeech()
+
         scope.launch(Dispatchers.Main.immediate) {
+            liveTurnWatchdogJob?.cancel()
+            liveTurnWatchdogJob = null
+            val wsToClose = activeWebSocket
+            activeWebSocket = null
+            runCatching { wsToClose?.close(1000, "Switching to fallback") }
+
             micStreamJob?.cancelAndJoin()
             playbackJob?.cancelAndJoin()
             pcmPlaybackChannel?.close()
             pcmPlaybackChannel = null
-            activeWebSocket = null
             restoreAudioMode()
 
-            if (sessionActive.get()) {
-                startNativeSpeechFallbackSession(fallbackNote = reason)
+            if (!sessionActive.get()) return@launch
+
+            startNativeSpeechFallbackSession(
+                fallbackNote = reason,
+                autoStartListening = capturedCaption.isBlank() && capturedPcm == null
+            )
+
+            if (capturedCaption.isNotBlank()) {
+                processNativeSpokenUserTurn(capturedCaption)
+            } else if (capturedPcm != null) {
+                processCapturedAudioTurnInFallback(capturedPcm)
             }
         }
     }
@@ -802,42 +1133,109 @@ class ScoutVoiceSessionManager(
     // 2. AUTOMATIC ANDROID NATIVE CONTINUOUS VOICE FALLBACK (STT + Tools + TTS)
     // =========================================================================
 
-    private suspend fun startNativeSpeechFallbackSession(fallbackNote: String? = null) =
-        withContext(Dispatchers.Main.immediate) {
-            if (!sessionActive.get()) return@withContext
+    private suspend fun startNativeSpeechFallbackSession(
+        fallbackNote: String? = null,
+        autoStartListening: Boolean = true
+    ) = withContext(Dispatchers.Main.immediate) {
+        if (!sessionActive.get()) return@withContext
 
-            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                _state.update {
-                    it.copy(
-                        engineMode = VoiceEngineMode.NATIVE_SPEECH_FALLBACK,
-                        phase = VoicePhase.ERROR,
-                        statusText = "Voice recognition service is unavailable on this device."
-                    )
-                }
-                return@withContext
-            }
+        val modelLabel = settingsStore.getSnapshot().preferredModel
+        ensureTtsInitialized()
 
-            val modelLabel = settingsStore.getSnapshot().preferredModel
+        val recognizerAvailable = SpeechRecognizer.isRecognitionAvailable(appContext)
+        if (!recognizerAvailable && autoStartListening) {
             _state.update {
                 it.copy(
                     engineMode = VoiceEngineMode.NATIVE_SPEECH_FALLBACK,
                     activeModelLabel = modelLabel,
-                    phase = if (it.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING,
-                    statusText = if (fallbackNote != null) {
-                        "Switched to continuous Scout Voice ($modelLabel) — listening..."
-                    } else {
-                        "Scout Voice active ($modelLabel) — speak naturally"
-                    }
+                    phase = VoicePhase.ERROR,
+                    statusText = "Voice recognition service is unavailable on this device."
                 )
             }
+            return@withContext
+        }
 
-            ensureTtsInitialized()
+        _state.update {
+            it.copy(
+                engineMode = VoiceEngineMode.NATIVE_SPEECH_FALLBACK,
+                activeModelLabel = modelLabel,
+                phase = when {
+                    !autoStartListening -> VoicePhase.THINKING
+                    it.isMuted -> VoicePhase.MUTED
+                    else -> VoicePhase.LISTENING
+                },
+                statusText = when {
+                    !autoStartListening -> "Scout is processing what you just said..."
+                    fallbackNote != null -> "Scout Voice active ($modelLabel) — speak naturally"
+                    else -> "Scout Voice active ($modelLabel) — speak naturally"
+                }
+            )
+        }
+
+        if (recognizerAvailable) {
             ensureSpeechRecognizerInitialized()
-
-            if (!_state.value.isMuted) {
+            if (autoStartListening && !_state.value.isMuted) {
                 startNativeListeningTurn()
             }
         }
+    }
+
+    private fun processCapturedAudioTurnInFallback(pcmBytes: ByteArray) {
+        _state.update {
+            it.copy(
+                liveUserCaption = "(Voice message captured)",
+                liveModelCaption = "",
+                phase = VoicePhase.THINKING,
+                audioLevel = 0.15f,
+                statusText = "Scout is processing your voice request..."
+            )
+        }
+
+        nativeTurnJob?.cancel()
+        nativeTurnJob = scope.launch {
+            runCatching {
+                val wavBytes = PcmWavEncoder.encodePcm16MonoToWav(pcmBytes)
+                geminiClient.runVoiceAssistantAudioTurn(
+                    wavBytes = wavBytes,
+                    priorConversation = _state.value.transcript,
+                    toolExecutor = toolExecutor,
+                    onToolAction = { chip ->
+                        hadToolActionInSession = true
+                        recordActionChip(
+                            chip = chip,
+                            createdWatch = chip.startsWith("Watch created:", ignoreCase = true)
+                        )
+                    }
+                )
+            }.onSuccess { result ->
+                if (!sessionActive.get()) return@onSuccess
+                val cleanSpeech = sanitizeForTts(result.spokenReply)
+                val updatedHistory = _state.value.transcript +
+                    ChatMessage(role = ChatMessage.ROLE_USER, text = "(Spoken audio request)") +
+                    ChatMessage(role = ChatMessage.ROLE_MODEL, text = cleanSpeech)
+
+                _state.update {
+                    it.copy(
+                        transcript = updatedHistory,
+                        liveUserCaption = "",
+                        liveModelCaption = cleanSpeech,
+                        phase = VoicePhase.SPEAKING,
+                        statusText = "Scout is speaking — tap orb to interrupt"
+                    )
+                }
+                speakViaTts(cleanSpeech)
+            }.onFailure { err ->
+                if (!sessionActive.get()) return@onFailure
+                _state.update {
+                    it.copy(
+                        phase = VoicePhase.ERROR,
+                        audioLevel = 0f,
+                        statusText = err.message ?: "Could not reach Gemini. Tap orb to retry."
+                    )
+                }
+            }
+        }
+    }
 
     private fun ensureTtsInitialized() {
         if (textToSpeech != null) return
@@ -864,6 +1262,19 @@ class ScoutVoiceSessionManager(
                         stopSyntheticSpeakingPulseAndResumeListening()
                     }
                 })
+                val queued = pendingTtsUtterance
+                pendingTtsUtterance = null
+                if (!queued.isNullOrBlank() && sessionActive.get()) {
+                    scope.launch(Dispatchers.Main.immediate) {
+                        speakViaTts(queued)
+                    }
+                }
+            } else {
+                isTtsReady = false
+                pendingTtsUtterance = null
+                if (_state.value.phase == VoicePhase.SPEAKING) {
+                    stopSyntheticSpeakingPulseAndResumeListening()
+                }
             }
         }
         textToSpeech = ttsInstance
@@ -898,8 +1309,16 @@ class ScoutVoiceSessionManager(
                         statusText = "Microphone muted"
                     )
                 }
-            } else {
+            } else if (SpeechRecognizer.isRecognitionAvailable(appContext)) {
                 startNativeListeningTurn()
+            } else {
+                _state.update {
+                    it.copy(
+                        phase = VoicePhase.IDLE,
+                        audioLevel = 0f,
+                        statusText = "Done"
+                    )
+                }
             }
         }
     }
@@ -935,6 +1354,17 @@ class ScoutVoiceSessionManager(
 
             override fun onError(error: Int) {
                 if (!sessionActive.get() || _state.value.isMuted) return
+
+                // Preserve partial recognition if Android STT caught speech before returning NO_MATCH
+                val salvaged = lastNativePartialSpeech.trim()
+                if (salvaged.length >= 3 &&
+                    (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                ) {
+                    lastNativePartialSpeech = ""
+                    processNativeSpokenUserTurn(salvaged)
+                    return
+                }
+
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
@@ -977,6 +1407,9 @@ class ScoutVoiceSessionManager(
                     ?.firstOrNull()
                     ?.trim()
                     .orEmpty()
+                    .ifEmpty { lastNativePartialSpeech.trim() }
+
+                lastNativePartialSpeech = ""
 
                 if (spoken.isEmpty()) {
                     if (sessionActive.get() && !_state.value.isMuted) {
@@ -994,7 +1427,13 @@ class ScoutVoiceSessionManager(
                     ?.trim()
                     .orEmpty()
                 if (partial.isNotEmpty()) {
-                    _state.update { it.copy(liveUserCaption = partial) }
+                    lastNativePartialSpeech = partial
+                    _state.update {
+                        it.copy(
+                            liveUserCaption = partial,
+                            statusText = "Hearing you — pause briefly when done (or tap orb to send)"
+                        )
+                    }
                 }
             }
 
@@ -1006,6 +1445,7 @@ class ScoutVoiceSessionManager(
     private fun startNativeListeningTurn() {
         if (!sessionActive.get() || _state.value.isMuted) return
         ensureSpeechRecognizerInitialized()
+        lastNativePartialSpeech = ""
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -1013,6 +1453,8 @@ class ScoutVoiceSessionManager(
             )
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
         }
         _state.update {
             it.copy(
@@ -1047,6 +1489,7 @@ class ScoutVoiceSessionManager(
                     conversation = updatedHistory,
                     toolExecutor = toolExecutor,
                     onToolAction = { chip ->
+                        hadToolActionInSession = true
                         recordActionChip(
                             chip = chip,
                             createdWatch = chip.startsWith("Watch created:", ignoreCase = true)
@@ -1083,9 +1526,14 @@ class ScoutVoiceSessionManager(
     }
 
     private fun speakViaTts(text: String) {
-        val tts = textToSpeech
-        if (tts == null || !isTtsReady || text.isBlank()) {
+        if (text.isBlank()) {
             stopSyntheticSpeakingPulseAndResumeListening()
+            return
+        }
+        val tts = textToSpeech
+        if (tts == null || !isTtsReady) {
+            pendingTtsUtterance = text
+            ensureTtsInitialized()
             return
         }
         val preferredLocale = detectSpeechLocale(text)
@@ -1093,12 +1541,15 @@ class ScoutVoiceSessionManager(
         if (langResult >= TextToSpeech.LANG_AVAILABLE) {
             tts.language = preferredLocale
         }
-        tts.speak(
+        val speakCode = tts.speak(
             text,
             TextToSpeech.QUEUE_FLUSH,
             null,
             "scout_voice_${UUID.randomUUID()}"
         )
+        if (speakCode == TextToSpeech.ERROR) {
+            stopSyntheticSpeakingPulseAndResumeListening()
+        }
     }
 
     private fun tearDownNativeSpeechAndTts() {
@@ -1203,11 +1654,20 @@ class ScoutVoiceSessionManager(
     companion object {
         const val LIVE_INPUT_SAMPLE_RATE = 16_000
         const val LIVE_OUTPUT_SAMPLE_RATE = 24_000
+        private const val LIVE_RESPONSE_WATCHDOG_MS = 4_500L
+        private const val MIN_MEANINGFUL_PCM_BYTES = 16_000 * 2 / 2 // 0.5s of 16kHz 16-bit mono
+        private const val MAX_TURN_PCM_BYTES = 16_000 * 2 * 25 // 25s cap (~800 KB)
+
+        private val CONTROL_TOKEN_REGEX = Regex("""<ctrl\d+>""", RegexOption.IGNORE_CASE)
 
         private val NORWEGIAN_HINT_REGEX = Regex(
             pattern = """[æøåÆØÅ]|\b(jeg|har|det|ikke|skal|kan|overvåk\w*|varsl\w*|opprett\w*|funn|sjekk\w*|lagr\w*)\b""",
             option = RegexOption.IGNORE_CASE
         )
+
+        internal fun stripControlTokens(raw: String): String {
+            return raw.replace(CONTROL_TOKEN_REGEX, "")
+        }
 
         fun detectSpeechLocale(text: String): Locale {
             return if (NORWEGIAN_HINT_REGEX.containsMatchIn(text)) {
@@ -1218,7 +1678,7 @@ class ScoutVoiceSessionManager(
         }
 
         fun sanitizeForTts(raw: String): String {
-            return raw
+            return stripControlTokens(raw)
                 .replace("**", "")
                 .replace("*", "")
                 .replace("`", "")

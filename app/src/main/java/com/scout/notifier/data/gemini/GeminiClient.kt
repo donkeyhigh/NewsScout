@@ -38,6 +38,7 @@ import java.net.URLEncoder
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 data class TokenUsage(
@@ -428,6 +429,159 @@ class GeminiClient(
                     name = fnName,
                     args = fnArgs,
                     recentTranscript = conversation
+                )
+                execResult.actionSummaryChip?.let { chip ->
+                    executedChips += chip
+                    onToolAction(chip)
+                }
+                responseParts += buildJsonObject {
+                    putJsonObject("functionResponse") {
+                        put("name", fnName)
+                        putJsonObject("response") {
+                            put("result", execResult.responseJson)
+                        }
+                    }
+                }
+            }
+
+            workingContents += buildJsonObject {
+                put("role", "user")
+                put("parts", JsonArray(responseParts))
+            }
+        }
+
+        if (accumulatedUsage.totalTokens > 0) {
+            settingsStore.recordTokenUsage(
+                promptTokens = accumulatedUsage.promptTokens,
+                candidateTokens = accumulatedUsage.candidateTokens,
+                totalTokens = accumulatedUsage.totalTokens,
+                incrementCheckCount = false
+            )
+        }
+
+        if (finalSpokenText.isBlank()) {
+            finalSpokenText = if (executedChips.isNotEmpty()) {
+                executedChips.last()
+            } else {
+                "Done."
+            }
+        }
+
+        VoiceAssistantTurnResult(
+            spokenReply = finalSpokenText,
+            executedActions = executedChips,
+            usage = accumulatedUsage
+        )
+    }
+
+    /**
+     * Processes a captured spoken audio utterance (`audio/wav` 16 kHz mono PCM) directly with
+     * standard Gemini Flash / Flash-Lite + all 8 Scout tools. Used seamlessly whenever a Live
+     * WebSocket preview model stalls, drops, or when the user taps "End Live" right after speaking.
+     */
+    suspend fun runVoiceAssistantAudioTurn(
+        wavBytes: ByteArray,
+        priorConversation: List<ChatMessage>,
+        toolExecutor: ScoutVoiceToolExecutor,
+        onToolAction: (String) -> Unit = {}
+    ): VoiceAssistantTurnResult = withContext(Dispatchers.IO) {
+        require(wavBytes.size > 44) { "Captured voice audio is empty." }
+        val settings = settingsStore.getSnapshot()
+        val targetModel = settings.preferredModel
+        val base64Wav = Base64.getEncoder().encodeToString(wavBytes)
+
+        val workingContents = ArrayList<JsonObject>()
+        for (msg in priorConversation.takeLast(12)) {
+            workingContents += buildJsonObject {
+                put("role", if (msg.role == ChatMessage.ROLE_MODEL) "model" else "user")
+                putJsonArray("parts") {
+                    add(buildJsonObject { put("text", msg.text) })
+                }
+            }
+        }
+
+        workingContents += buildJsonObject {
+            put("role", "user")
+            putJsonArray("parts") {
+                add(
+                    buildJsonObject {
+                        putJsonObject("inlineData") {
+                            put("mimeType", "audio/wav")
+                            put("data", base64Wav)
+                        }
+                    }
+                )
+                add(
+                    buildJsonObject {
+                        put(
+                            "text",
+                            "Listen to the user's spoken audio message above (Norwegian or English). " +
+                                "Execute any appropriate Scout tool immediately (such as create_watch, list_watches, " +
+                                "get_recent_findings, update_watch, set_watch_active, delete_watch, trigger_watch_check, " +
+                                "or mark_findings_read) and answer naturally in the exact same language the user spoke."
+                        )
+                    }
+                )
+            }
+        }
+
+        val executedChips = ArrayList<String>()
+        var accumulatedUsage = TokenUsage()
+        var finalSpokenText = ""
+
+        for (round in 0 until 4) {
+            val payload = buildJsonObject {
+                putJsonObject("systemInstruction") {
+                    putJsonArray("parts") {
+                        add(buildJsonObject { put("text", ScoutVoiceToolExecutor.LIVE_VOICE_SYSTEM_PROMPT) })
+                    }
+                }
+                put("contents", JsonArray(workingContents))
+                put("tools", ScoutVoiceToolExecutor.buildToolsJsonArray())
+                putJsonObject("generationConfig") {
+                    put("temperature", 0.3)
+                    put("maxOutputTokens", 380)
+                }
+            }
+
+            val root = executeGenerateContentJsonRoot(
+                model = targetModel,
+                payload = payload
+            )
+
+            val usageObj = root["usageMetadata"]?.jsonObject
+            val pTok = usageObj?.get("promptTokenCount")?.jsonPrimitive?.intOrNull ?: 0
+            val cTok = usageObj?.get("candidatesTokenCount")?.jsonPrimitive?.intOrNull ?: 0
+            val tTok = usageObj?.get("totalTokenCount")?.jsonPrimitive?.intOrNull ?: (pTok + cTok)
+            accumulatedUsage += TokenUsage(pTok, cTok, tTok)
+
+            val firstCandidate = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+                ?: break
+            val modelContentObj = firstCandidate["content"]?.jsonObject ?: break
+            val parts = modelContentObj["parts"]?.jsonArray.orEmpty()
+
+            val functionCallParts = parts.mapNotNull { it.jsonObject["functionCall"]?.jsonObject }
+            val textChunks = parts.mapNotNull { partObj ->
+                val isThought = partObj.jsonObject["thought"]?.jsonPrimitive?.contentOrNull == "true" ||
+                    partObj.jsonObject["thought"]?.toString() == "true"
+                if (isThought) null else partObj.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+            }
+
+            if (functionCallParts.isEmpty()) {
+                finalSpokenText = textChunks.joinToString(" ").trim()
+                break
+            }
+
+            workingContents += modelContentObj
+
+            val responseParts = ArrayList<JsonObject>()
+            for (fnCall in functionCallParts) {
+                val fnName = fnCall["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val fnArgs = fnCall["args"]?.jsonObject ?: buildJsonObject {}
+                val execResult = toolExecutor.executeTool(
+                    name = fnName,
+                    args = fnArgs,
+                    recentTranscript = priorConversation
                 )
                 execResult.actionSummaryChip?.let { chip ->
                     executedChips += chip

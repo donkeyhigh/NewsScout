@@ -77,10 +77,9 @@ object GeminiModelCatalog {
 
     val FALLBACK_LIVE_VOICE_MODELS: List<String> = listOf(
         "gemini-2.5-flash-native-audio-preview-12-2025",
-        "gemini-2.5-flash-native-audio-preview-09-2025",
         "gemini-live-2.5-flash-preview",
-        "gemini-2.0-flash-live-001",
-        "gemini-2.0-flash-exp"
+        "gemini-2.5-flash-native-audio-preview-09-2025",
+        "gemini-2.0-flash-live-001"
     )
 
     /**
@@ -111,10 +110,12 @@ object GeminiModelCatalog {
             val version = extractVersion(lower) ?: 2.5
             var score = version * 100.0
             if (lower.contains("native-audio")) score += 80.0
-            if (lower.contains("live")) score += 60.0
+            if (lower.contains("live")) score += 65.0
             if (lower.contains("flash")) score += 30.0
+            if (lower.contains("thinking")) score -= 75.0
+            if (lower.contains("dialog")) score -= 50.0
             if (lower.contains("duplex")) score -= 120.0
-            if (lower.contains("-exp")) score -= 40.0
+            if (lower.contains("-exp")) score -= 45.0
             candidates += id to score
         }
 

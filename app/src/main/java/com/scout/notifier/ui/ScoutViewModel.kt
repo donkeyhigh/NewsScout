@@ -1172,7 +1172,80 @@ class ScoutViewModel(
     }
 
     fun stopVoiceConversation() {
-        voiceSessionManager.stopSession()
+        val pending = voiceSessionManager.stopSessionAndExtractPendingCapture()
+        val hasUnansweredSpeech = !pending.unansweredText.isNullOrBlank() || pending.unansweredWavBytes != null
+        val hasUnhandledTranscript = !pending.hadToolActionInSession &&
+            !pending.hasCreatedWatchInSession &&
+            pending.transcript.any { it.role == ChatMessage.ROLE_USER } &&
+            pending.transcript.lastOrNull()?.role == ChatMessage.ROLE_USER
+
+        if (!hasUnansweredSpeech && !hasUnhandledTranscript) {
+            return
+        }
+
+        _snackbarEvents.tryEmit("Processing your voice command...")
+
+        viewModelScope.launch {
+            var createdWatch = false
+            runCatching {
+                when {
+                    !pending.unansweredText.isNullOrBlank() -> {
+                        val combined = pending.transcript + ChatMessage(
+                            role = ChatMessage.ROLE_USER,
+                            text = pending.unansweredText
+                        )
+                        geminiClient.runVoiceAssistantTurn(
+                            conversation = combined,
+                            toolExecutor = voiceSessionManager.toolExecutor,
+                            onToolAction = { chip ->
+                                if (chip.startsWith("Watch created:", ignoreCase = true)) {
+                                    createdWatch = true
+                                }
+                            }
+                        )
+                    }
+                    pending.unansweredWavBytes != null -> {
+                        geminiClient.runVoiceAssistantAudioTurn(
+                            wavBytes = pending.unansweredWavBytes,
+                            priorConversation = pending.transcript,
+                            toolExecutor = voiceSessionManager.toolExecutor,
+                            onToolAction = { chip ->
+                                if (chip.startsWith("Watch created:", ignoreCase = true)) {
+                                    createdWatch = true
+                                }
+                            }
+                        )
+                    }
+                    else -> {
+                        geminiClient.runVoiceAssistantTurn(
+                            conversation = pending.transcript,
+                            toolExecutor = voiceSessionManager.toolExecutor,
+                            onToolAction = { chip ->
+                                if (chip.startsWith("Watch created:", ignoreCase = true)) {
+                                    createdWatch = true
+                                }
+                            }
+                        )
+                    }
+                }
+            }.onSuccess { turnResult ->
+                if (createdWatch) {
+                    _homeSection.value = HomeSection.WATCHES
+                    viewModelScope.launch { rssManager.syncGistFeedsBestEffort() }
+                }
+                ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+
+                val summaryMessage = turnResult.executedActions.lastOrNull()
+                    ?: turnResult.spokenReply.take(140)
+                if (summaryMessage.isNotBlank()) {
+                    _snackbarEvents.tryEmit(summaryMessage)
+                }
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit(
+                    err.message ?: "Could not finish voice command. Check your API key or network."
+                )
+            }
+        }
     }
 
     fun toggleVoiceMute() {
@@ -1185,15 +1258,22 @@ class ScoutViewModel(
 
     fun saveWatchFromVoiceTranscript() {
         val snapshot = voiceState.value
-        if (snapshot.transcript.isEmpty() || snapshot.isSavingManualWatch) return
+        val fullTranscript = buildList<ChatMessage> {
+            addAll(snapshot.transcript)
+            val liveCaption = snapshot.liveUserCaption.trim()
+            if (liveCaption.isNotEmpty() && lastOrNull()?.text != liveCaption) {
+                add(ChatMessage(role = ChatMessage.ROLE_USER, text = liveCaption))
+            }
+        }
+        if (fullTranscript.isEmpty() || snapshot.isSavingManualWatch) return
 
         voiceSessionManager.markSavingManualWatch(true)
         viewModelScope.launch {
             runCatching {
-                val compiled = geminiClient.compileWatcherFromConversation(snapshot.transcript)
+                val compiled = geminiClient.compileWatcherFromConversation(fullTranscript)
                 val newId = repository.createWatcherFromCompiledSpec(
                     spec = compiled.spec,
-                    conversation = snapshot.transcript
+                    conversation = fullTranscript
                 )
                 if (!settings.value.globalPause) {
                     WorkScheduler.schedulePeriodicWatcherSweep(appContext)
