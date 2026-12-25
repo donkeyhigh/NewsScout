@@ -157,21 +157,61 @@ object PcmWavEncoder {
     }
 }
 
+enum class VoiceLanguageOption(
+    val code: String,
+    val shortBadge: String,
+    val label: String,
+    val englishLanguageName: String,
+    val bcp47Tag: String?
+) {
+    AUTO("auto", "Auto", "Auto-detect language", "the exact language the user speaks", null),
+    NORWEGIAN("nb-NO", "NO", "Norwegian (Norsk)", "Norwegian (Bokmål)", "nb-NO"),
+    ENGLISH_US("en-US", "EN", "English (US)", "English", "en-US"),
+    ENGLISH_GB("en-GB", "UK", "English (UK)", "English (UK)", "en-GB"),
+    SWEDISH("sv-SE", "SV", "Swedish (Svenska)", "Swedish", "sv-SE"),
+    DANISH("da-DK", "DA", "Danish (Dansk)", "Danish", "da-DK"),
+    GERMAN("de-DE", "DE", "German (Deutsch)", "German", "de-DE"),
+    SPANISH("es-ES", "ES", "Spanish (Español)", "Spanish", "es-ES"),
+    FRENCH("fr-FR", "FR", "French (Français)", "French", "fr-FR");
+
+    companion object {
+        fun fromCode(code: String?): VoiceLanguageOption {
+            val clean = code?.trim().orEmpty()
+            return entries.firstOrNull { it.code.equals(clean, ignoreCase = true) } ?: AUTO
+        }
+    }
+}
+
 object GeminiLiveWireProtocol {
 
     fun buildSetupJson(
         modelId: String,
         includeTranscriptions: Boolean,
-        includeVadConfig: Boolean
+        includeVadConfig: Boolean,
+        voiceLanguageCode: String = "auto",
+        includeSpeechLanguageConfig: Boolean = false
     ): JsonObject = buildJsonObject {
+        val langOption = VoiceLanguageOption.fromCode(voiceLanguageCode)
         putJsonObject("setup") {
             put("model", "models/${modelId.removePrefix("models/")}")
             putJsonObject("generationConfig") {
                 put("responseModalities", JsonArray(listOf(JsonPrimitive("AUDIO"))))
+                if (includeSpeechLanguageConfig && langOption.bcp47Tag != null) {
+                    putJsonObject("speechConfig") {
+                        put("languageCode", langOption.bcp47Tag)
+                    }
+                }
             }
             putJsonObject("systemInstruction") {
                 putJsonArray("parts") {
-                    add(buildJsonObject { put("text", ScoutVoiceToolExecutor.LIVE_VOICE_SYSTEM_PROMPT) })
+                    add(
+                        buildJsonObject {
+                            put(
+                                "text",
+                                ScoutVoiceToolExecutor.buildLiveVoiceSystemPrompt(langOption.code)
+                            )
+                        }
+                    )
                 }
             }
             if (includeVadConfig) {

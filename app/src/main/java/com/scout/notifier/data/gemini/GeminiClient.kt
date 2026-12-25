@@ -12,6 +12,7 @@ import com.scout.notifier.data.model.WatcherMode
 import com.scout.notifier.data.prefs.SettingsStore
 import com.scout.notifier.util.HashUtils
 import com.scout.notifier.voice.ScoutVoiceToolExecutor
+import com.scout.notifier.voice.VoiceLanguageOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -360,6 +361,7 @@ class GeminiClient(
         require(conversation.isNotEmpty()) { "Voice conversation cannot be empty." }
         val settings = settingsStore.getSnapshot()
         val targetModel = settings.preferredModel
+        val systemPrompt = ScoutVoiceToolExecutor.buildLiveVoiceSystemPrompt(settings.voiceLanguageCode)
 
         val workingContents = ArrayList<JsonObject>()
         for (msg in conversation.takeLast(16)) {
@@ -379,7 +381,7 @@ class GeminiClient(
             val payload = buildJsonObject {
                 putJsonObject("systemInstruction") {
                     putJsonArray("parts") {
-                        add(buildJsonObject { put("text", ScoutVoiceToolExecutor.LIVE_VOICE_SYSTEM_PROMPT) })
+                        add(buildJsonObject { put("text", systemPrompt) })
                     }
                 }
                 put("contents", JsonArray(workingContents))
@@ -488,6 +490,13 @@ class GeminiClient(
         require(wavBytes.size > 44) { "Captured voice audio is empty." }
         val settings = settingsStore.getSnapshot()
         val targetModel = settings.preferredModel
+        val langOption = VoiceLanguageOption.fromCode(settings.voiceLanguageCode)
+        val systemPrompt = ScoutVoiceToolExecutor.buildLiveVoiceSystemPrompt(langOption.code)
+        val languageHint = if (langOption == VoiceLanguageOption.AUTO) {
+            "Listen to the user's spoken audio message above and answer naturally in the exact same language the user spoke."
+        } else {
+            "Listen to the user's spoken audio message above in ${langOption.englishLanguageName} (${langOption.code}) and answer naturally in ${langOption.englishLanguageName}."
+        }
         val base64Wav = Base64.getEncoder().encodeToString(wavBytes)
 
         val workingContents = ArrayList<JsonObject>()
@@ -515,10 +524,9 @@ class GeminiClient(
                     buildJsonObject {
                         put(
                             "text",
-                            "Listen to the user's spoken audio message above (Norwegian or English). " +
-                                "Execute any appropriate Scout tool immediately (such as create_watch, list_watches, " +
-                                "get_recent_findings, update_watch, set_watch_active, delete_watch, trigger_watch_check, " +
-                                "or mark_findings_read) and answer naturally in the exact same language the user spoke."
+                            "$languageHint Execute any appropriate Scout tool immediately (such as create_watch, " +
+                                "list_watches, get_recent_findings, update_watch, set_watch_active, delete_watch, " +
+                                "trigger_watch_check, or mark_findings_read)."
                         )
                     }
                 )
@@ -533,7 +541,7 @@ class GeminiClient(
             val payload = buildJsonObject {
                 putJsonObject("systemInstruction") {
                     putJsonArray("parts") {
-                        add(buildJsonObject { put("text", ScoutVoiceToolExecutor.LIVE_VOICE_SYSTEM_PROMPT) })
+                        add(buildJsonObject { put("text", systemPrompt) })
                     }
                 }
                 put("contents", JsonArray(workingContents))

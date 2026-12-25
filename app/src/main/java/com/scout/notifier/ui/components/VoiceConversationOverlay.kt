@@ -43,18 +43,24 @@ import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -84,6 +90,7 @@ import com.scout.notifier.ui.theme.ScoutTextMuted
 import com.scout.notifier.ui.theme.ScoutTextPrimary
 import com.scout.notifier.ui.theme.ScoutTextSecondary
 import com.scout.notifier.voice.VoiceEngineMode
+import com.scout.notifier.voice.VoiceLanguageOption
 import com.scout.notifier.voice.VoicePhase
 import com.scout.notifier.voice.VoiceSessionUiState
 
@@ -93,10 +100,16 @@ fun VoiceConversationOverlay(
     state: VoiceSessionUiState,
     onOrbTapped: () -> Unit,
     onToggleMute: () -> Unit,
+    onSelectLanguage: (String) -> Unit,
     onSaveTranscriptAsWatch: () -> Unit,
     onEndSession: () -> Unit
 ) {
     BackHandler(onBack = onEndSession)
+
+    var languageMenuExpanded by remember { mutableStateOf(false) }
+    val selectedLanguage = remember(state.selectedLanguageCode) {
+        VoiceLanguageOption.fromCode(state.selectedLanguageCode)
+    }
 
     val canManualSaveWatch = (state.transcript.isNotEmpty() || state.liveUserCaption.isNotBlank()) &&
         !state.hasCreatedWatchInSession &&
@@ -135,7 +148,7 @@ fun VoiceConversationOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // 1. Top Header: Live Mode Pill + Optional Manual Save Watch
+            // 1. Top Header: Live Mode Pill + Language Selector + Optional Manual Save Watch
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -144,7 +157,8 @@ fun VoiceConversationOverlay(
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = ScoutSurfaceElevated,
-                    border = BorderStroke(1.dp, ScoutBorderActive)
+                    border = BorderStroke(1.dp, ScoutBorderActive),
+                    modifier = Modifier.weight(1f, fill = false)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -167,46 +181,112 @@ fun VoiceConversationOverlay(
                             color = ScoutCyanBright,
                             fontWeight = FontWeight.Bold
                         )
-                        if (state.activeModelLabel.isNotBlank()) {
-                            Text(
-                                text = " • ${state.activeModelLabel}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ScoutTextMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
                     }
                 }
 
-                if (canManualSaveWatch || state.isSavingManualWatch) {
-                    Button(
-                        onClick = onSaveTranscriptAsWatch,
-                        enabled = !state.isSavingManualWatch,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ScoutCyan,
-                            contentColor = ScoutOnCyan
-                        ),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        if (state.isSavingManualWatch) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = ScoutOnCyan
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Saving...", style = MaterialTheme.typography.labelLarge)
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text("Save Watch", style = MaterialTheme.typography.labelLarge)
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box {
+                        Surface(
+                            onClick = { languageMenuExpanded = true },
+                            shape = RoundedCornerShape(18.dp),
+                            color = ScoutSurfaceElevated,
+                            border = BorderStroke(1.dp, ScoutBorderActive)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Language,
+                                    contentDescription = "Voice language",
+                                    tint = ScoutCyan,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = selectedLanguage.shortBadge,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = ScoutTextPrimary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = ScoutTextSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = languageMenuExpanded,
+                            onDismissRequest = { languageMenuExpanded = false },
+                            modifier = Modifier.background(ScoutSurfaceElevated)
+                        ) {
+                            VoiceLanguageOption.entries.forEach { option ->
+                                val isSelected = option.code == selectedLanguage.code
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = option.label,
+                                            color = if (isSelected) ScoutCyanBright else ScoutTextPrimary,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    trailingIcon = if (isSelected) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = ScoutCyan,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        languageMenuExpanded = false
+                                        onSelectLanguage(option.code)
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    if (canManualSaveWatch || state.isSavingManualWatch) {
+                        Button(
+                            onClick = onSaveTranscriptAsWatch,
+                            enabled = !state.isSavingManualWatch,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ScoutCyan,
+                                contentColor = ScoutOnCyan
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            if (state.isSavingManualWatch) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = ScoutOnCyan
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Saving...", style = MaterialTheme.typography.labelLarge)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Save", style = MaterialTheme.typography.labelLarge)
+                            }
                         }
                     }
                 }
@@ -265,9 +345,15 @@ fun VoiceConversationOverlay(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        VoiceHintPill("\"Varsle meg når et nytt Resident Evil-spill annonseres\"")
-                        VoiceHintPill("\"Har det kommet inn noen nye funn i dag?\"")
-                        VoiceHintPill("\"Hvilke aktive overvåkninger har jeg nå?\"")
+                        if (selectedLanguage == VoiceLanguageOption.NORWEGIAN) {
+                            VoiceHintPill("\"Varsle meg når et nytt Resident Evil-spill annonseres\"")
+                            VoiceHintPill("\"Har det kommet inn noen nye funn i dag?\"")
+                            VoiceHintPill("Voice closes automatically once a new watch is added")
+                        } else {
+                            VoiceHintPill("\"Notify me when a new Resident Evil game is announced\"")
+                            VoiceHintPill("\"Do I have any new findings today?\"")
+                            VoiceHintPill("Voice closes automatically once a new watch is added")
+                        }
                     }
                 }
             }

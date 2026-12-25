@@ -14,6 +14,7 @@ import com.scout.notifier.voice.GeminiLiveWireProtocol
 import com.scout.notifier.voice.PcmWavEncoder
 import com.scout.notifier.voice.ScoutVoiceSessionManager
 import com.scout.notifier.voice.ScoutVoiceToolExecutor
+import com.scout.notifier.voice.VoiceLanguageOption
 import com.scout.notifier.voice.VoiceTurnVadTracker
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -425,10 +426,18 @@ class CoreLogicTest {
         val setupJson = GeminiLiveWireProtocol.buildSetupJson(
             modelId = "gemini-2.5-flash-native-audio-preview-12-2025",
             includeTranscriptions = true,
-            includeVadConfig = true
+            includeVadConfig = true,
+            voiceLanguageCode = "nb-NO",
+            includeSpeechLanguageConfig = true
         ).toString()
         assertTrue(setupJson.contains("\"realtimeInputConfig\""))
         assertTrue(setupJson.contains("\"END_SENSITIVITY_HIGH\""))
+        assertTrue(setupJson.contains("\"languageCode\":\"nb-NO\""))
+        assertTrue(setupJson.contains("Norwegian (Bokmål)"))
+
+        assertEquals(VoiceLanguageOption.NORWEGIAN, VoiceLanguageOption.fromCode("nb-no"))
+        assertEquals(VoiceLanguageOption.ENGLISH_US, VoiceLanguageOption.fromCode("en-US"))
+        assertEquals(VoiceLanguageOption.AUTO, VoiceLanguageOption.fromCode("unknown"))
 
         val rawPcm = ByteArray(640) { (it % 127).toByte() }
         val wav = PcmWavEncoder.encodePcm16MonoToWav(rawPcm, sampleRate = 16_000)

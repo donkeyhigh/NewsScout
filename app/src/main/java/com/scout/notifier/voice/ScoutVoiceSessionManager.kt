@@ -26,6 +26,7 @@ import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.scout.notifier.data.gemini.GeminiClient
 import com.scout.notifier.data.model.ChatMessage
+import com.scout.notifier.data.prefs.AppSettings
 import com.scout.notifier.data.prefs.SettingsStore
 import com.scout.notifier.data.repository.ScoutRepository
 import java.io.ByteArrayOutputStream
@@ -91,6 +92,7 @@ data class VoiceSessionUiState(
     val isOverlayVisible: Boolean = false,
     val engineMode: VoiceEngineMode = VoiceEngineMode.GEMINI_LIVE_WS,
     val activeModelLabel: String = "",
+    val selectedLanguageCode: String = AppSettings.DEFAULT_VOICE_LANGUAGE,
     val phase: VoicePhase = VoicePhase.IDLE,
     val statusText: String = "",
     val audioLevel: Float = 0f,
@@ -161,6 +163,7 @@ class ScoutVoiceSessionManager(
     private var playbackJob: Job? = null
     private var liveTurnWatchdogJob: Job? = null
     private var ttsPulseJob: Job? = null
+    private var ttsSafetyAutoCloseJob: Job? = null
     private var nativeTurnJob: Job? = null
 
     private var activeWebSocket: WebSocket? = null
@@ -193,6 +196,14 @@ class ScoutVoiceSessionManager(
     @Volatile
     private var sawAudioInCurrentLiveServerTurn: Boolean = false
 
+    @Volatile
+    private var pendingAutoCloseAfterWatchCreated: Boolean = false
+
+    @Volatile
+    private var latestCreatedWatchChip: String? = null
+
+    private var onWatchCreatedAutoCloseCallback: ((String) -> Unit)? = null
+
     fun hasMicPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
             appContext,
@@ -200,7 +211,10 @@ class ScoutVoiceSessionManager(
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun startSession(onMissingApiKey: () -> Unit) {
+    fun startSession(
+        onMissingApiKey: () -> Unit,
+        onWatchCreatedAutoClose: ((String) -> Unit)? = null
+    ) {
         val apiKey = settingsStore.getApiKey().trim()
         if (apiKey.isBlank()) {
             onMissingApiKey()
@@ -218,28 +232,104 @@ class ScoutVoiceSessionManager(
         }
 
         if (sessionActive.get()) return
+        onWatchCreatedAutoCloseCallback = onWatchCreatedAutoClose
         sessionActive.set(true)
         hadToolActionInSession = false
         sawAudioInCurrentLiveServerTurn = false
+        pendingAutoCloseAfterWatchCreated = false
+        latestCreatedWatchChip = null
         pendingTtsUtterance = null
         lastNativePartialSpeech = ""
         synchronized(userCaptionAccumulator) { userCaptionAccumulator.clear() }
         synchronized(modelCaptionAccumulator) { modelCaptionAccumulator.clear() }
         clearCapturedTurnBuffer()
 
-        _state.value = VoiceSessionUiState(
-            isOverlayVisible = true,
-            engineMode = VoiceEngineMode.GEMINI_LIVE_WS,
-            phase = VoicePhase.CONNECTING,
-            statusText = "Connecting to Scout Live..."
-        )
-
         connectJob = scope.launch {
-            val connectedLive = tryStartGeminiLiveWebSocket(apiKey)
+            val langCode = settingsStore.getSnapshot().voiceLanguageCode
+            _state.value = VoiceSessionUiState(
+                isOverlayVisible = true,
+                engineMode = VoiceEngineMode.GEMINI_LIVE_WS,
+                selectedLanguageCode = langCode,
+                phase = VoicePhase.CONNECTING,
+                statusText = "Connecting to Scout Live..."
+            )
+
+            val connectedLive = tryStartGeminiLiveWebSocket(apiKey, langCode)
             if (!connectedLive && sessionActive.get()) {
                 startNativeSpeechFallbackSession()
             }
         }
+    }
+
+    /**
+     * Persists a new voice language choice and hot-reloads the active voice session if open.
+     */
+    fun selectVoiceLanguage(languageCode: String) {
+        val option = VoiceLanguageOption.fromCode(languageCode)
+        scope.launch {
+            settingsStore.setVoiceLanguage(option.code)
+            _state.update { it.copy(selectedLanguageCode = option.code) }
+
+            if (!sessionActive.get()) return@launch
+            val apiKey = settingsStore.getApiKey().trim()
+            if (apiKey.isBlank()) return@launch
+
+            val preservedTranscript = _state.value.transcript
+            val preservedChips = _state.value.actionChips
+            val preservedCreated = _state.value.hasCreatedWatchInSession
+            val wasMuted = _state.value.isMuted
+
+            // Tear down current live/native transport while keeping overlay & history intact
+            connectJob?.cancelAndJoin()
+            liveTurnWatchdogJob?.cancel()
+            ttsPulseJob?.cancel()
+            ttsSafetyAutoCloseJob?.cancel()
+            nativeTurnJob?.cancel()
+            val oldWs = activeWebSocket
+            activeWebSocket = null
+            runCatching { oldWs?.close(1000, "Switching language") }
+            micStreamJob?.cancelAndJoin()
+            playbackJob?.cancelAndJoin()
+            pcmPlaybackChannel?.close()
+            pcmPlaybackChannel = null
+            tearDownNativeSpeechAndTts()
+            clearCapturedTurnBuffer()
+            synchronized(userCaptionAccumulator) { userCaptionAccumulator.clear() }
+            synchronized(modelCaptionAccumulator) { modelCaptionAccumulator.clear() }
+
+            _state.update {
+                it.copy(
+                    selectedLanguageCode = option.code,
+                    phase = VoicePhase.CONNECTING,
+                    liveUserCaption = "",
+                    liveModelCaption = "",
+                    audioLevel = 0f,
+                    statusText = "Switching voice language to ${option.label}...",
+                    transcript = preservedTranscript,
+                    actionChips = preservedChips,
+                    hasCreatedWatchInSession = preservedCreated,
+                    isMuted = wasMuted
+                )
+            }
+
+            connectJob = scope.launch {
+                val connectedLive = tryStartGeminiLiveWebSocket(apiKey, option.code)
+                if (!connectedLive && sessionActive.get()) {
+                    startNativeSpeechFallbackSession()
+                }
+            }
+        }
+    }
+
+    private fun triggerAutoCloseAfterWatchCreated() {
+        if (!sessionActive.get()) return
+        val summary = latestCreatedWatchChip ?: "Watch created"
+        val callback = onWatchCreatedAutoCloseCallback
+        pendingAutoCloseAfterWatchCreated = false
+        latestCreatedWatchChip = null
+        onWatchCreatedAutoCloseCallback = null
+        stopSession()
+        callback?.invoke(summary)
     }
 
     fun stopSession() {
@@ -289,8 +379,13 @@ class ScoutVoiceSessionManager(
         playbackJob = null
         ttsPulseJob?.cancel()
         ttsPulseJob = null
+        ttsSafetyAutoCloseJob?.cancel()
+        ttsSafetyAutoCloseJob = null
         nativeTurnJob?.cancel()
         nativeTurnJob = null
+        pendingAutoCloseAfterWatchCreated = false
+        latestCreatedWatchChip = null
+        onWatchCreatedAutoCloseCallback = null
 
         runCatching { activeWebSocket?.close(1000, "User ended session") }
         activeWebSocket = null
@@ -478,32 +573,57 @@ class ScoutVoiceSessionManager(
     // 1. REAL-TIME GEMINI LIVE WEBSOCKET (`BidiGenerateContent` 16kHz -> 24kHz)
     // =========================================================================
 
-    private suspend fun tryStartGeminiLiveWebSocket(apiKey: String): Boolean {
+    private suspend fun tryStartGeminiLiveWebSocket(
+        apiKey: String,
+        voiceLanguageCode: String
+    ): Boolean {
         val candidateModels = geminiClient.discoverLiveVoiceModels().take(3)
         if (candidateModels.isEmpty()) {
             return false
         }
+        val langOpt = VoiceLanguageOption.fromCode(voiceLanguageCode)
 
         for (modelId in candidateModels) {
             if (!sessionActive.get()) return false
-            // 1. Full modern setup (realtimeInputConfig VAD + live transcriptions)
+
+            // 1. If a specific language was chosen, try native speechConfig.languageCode + VAD + transcriptions first
+            if (langOpt.bcp47Tag != null) {
+                if (attemptSingleLiveModelConnection(
+                        apiKey = apiKey,
+                        modelId = modelId,
+                        voiceLanguageCode = langOpt.code,
+                        includeTranscriptions = true,
+                        includeVadConfig = true,
+                        includeSpeechLanguageConfig = true
+                    )
+                ) {
+                    return true
+                }
+            }
+
+            if (!sessionActive.get()) return false
+            // 2. Full modern setup (systemInstruction language lock + realtimeInputConfig VAD + live transcriptions)
             if (attemptSingleLiveModelConnection(
                     apiKey = apiKey,
                     modelId = modelId,
+                    voiceLanguageCode = langOpt.code,
                     includeTranscriptions = true,
-                    includeVadConfig = true
+                    includeVadConfig = true,
+                    includeSpeechLanguageConfig = false
                 )
             ) {
                 return true
             }
 
             if (!sessionActive.get()) return false
-            // 2. Fallback setup without optional transcriptions/VAD block for older live models
+            // 3. Minimal fallback setup for older live models
             if (attemptSingleLiveModelConnection(
                     apiKey = apiKey,
                     modelId = modelId,
+                    voiceLanguageCode = langOpt.code,
                     includeTranscriptions = false,
-                    includeVadConfig = false
+                    includeVadConfig = false,
+                    includeSpeechLanguageConfig = false
                 )
             ) {
                 return true
@@ -515,8 +635,10 @@ class ScoutVoiceSessionManager(
     private suspend fun attemptSingleLiveModelConnection(
         apiKey: String,
         modelId: String,
+        voiceLanguageCode: String,
         includeTranscriptions: Boolean,
-        includeVadConfig: Boolean
+        includeVadConfig: Boolean,
+        includeSpeechLanguageConfig: Boolean
     ): Boolean = withContext(Dispatchers.IO) {
         val handshake = CompletableDeferred<Boolean>()
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
@@ -537,7 +659,9 @@ class ScoutVoiceSessionManager(
                 val setupPayload = GeminiLiveWireProtocol.buildSetupJson(
                     modelId = modelId,
                     includeTranscriptions = includeTranscriptions,
-                    includeVadConfig = includeVadConfig
+                    includeVadConfig = includeVadConfig,
+                    voiceLanguageCode = voiceLanguageCode,
+                    includeSpeechLanguageConfig = includeSpeechLanguageConfig
                 )
                 webSocket.send(setupPayload.toString())
             }
@@ -590,12 +714,14 @@ class ScoutVoiceSessionManager(
         startLivePcmPlaybackWorker()
         startLiveMicCaptureWorker(ws)
 
+        val langLabel = VoiceLanguageOption.fromCode(voiceLanguageCode).label
         _state.update {
             it.copy(
                 engineMode = VoiceEngineMode.GEMINI_LIVE_WS,
                 activeModelLabel = modelId,
+                selectedLanguageCode = voiceLanguageCode,
                 phase = if (it.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING,
-                statusText = "Gemini Live connected — speak naturally, then pause briefly"
+                statusText = "Gemini Live ($langLabel) — speak naturally, then pause briefly"
             )
         }
         true
@@ -752,8 +878,15 @@ class ScoutVoiceSessionManager(
 
                 if (sawAudioInCurrentLiveServerTurn) {
                     sawAudioInCurrentLiveServerTurn = false
-                    // Let playbackJob switch phase -> LISTENING after the final buffered PCM chunk plays out
+                    // Let playbackJob switch phase -> LISTENING (or auto-close if watch created) after final PCM plays out
                     pcmPlaybackChannel?.trySend(PlaybackEvent.TurnFinished(generation = gen))
+                } else if (pendingAutoCloseAfterWatchCreated) {
+                    scope.launch(Dispatchers.Main.immediate) {
+                        delay(650)
+                        if (sessionActive.get() && pendingAutoCloseAfterWatchCreated) {
+                            triggerAutoCloseAfterWatchCreated()
+                        }
+                    }
                 } else {
                     _state.update { current ->
                         val nextPhase = if (current.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING
@@ -829,11 +962,14 @@ class ScoutVoiceSessionManager(
                 webSocket.send(toolResponsePayload.toString())
                 liveTurnWatchdogJob?.cancel()
                 liveTurnWatchdogJob = scope.launch {
-                    delay(5_000L)
-                    if (sessionActive.get() &&
-                        _state.value.engineMode == VoiceEngineMode.GEMINI_LIVE_WS &&
-                        _state.value.phase == VoicePhase.THINKING
-                    ) {
+                    val waitMs = if (pendingAutoCloseAfterWatchCreated) 3_600L else 5_000L
+                    delay(waitMs)
+                    if (!sessionActive.get() || _state.value.engineMode != VoiceEngineMode.GEMINI_LIVE_WS) {
+                        return@launch
+                    }
+                    if (pendingAutoCloseAfterWatchCreated && _state.value.phase != VoicePhase.SPEAKING) {
+                        triggerAutoCloseAfterWatchCreated()
+                    } else if (_state.value.phase == VoicePhase.THINKING) {
                         _state.update { current ->
                             current.copy(
                                 phase = if (current.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING,
@@ -939,21 +1075,30 @@ class ScoutVoiceSessionManager(
                             track.write(event.bytes, 0, event.bytes.size)
                         }
                         is PlaybackEvent.TurnFinished -> {
-                            // Brief cushion for AudioTrack hardware ring buffer to finish last ~120ms
-                            delay(140)
+                            // Brief cushion for AudioTrack hardware ring buffer to finish last ~140ms
+                            delay(180)
                             if (event.generation == playbackGeneration.get() && sessionActive.get()) {
-                                clearCapturedTurnBuffer()
-                                _state.update { current ->
-                                    val nextPhase = if (current.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING
-                                    current.copy(
-                                        phase = nextPhase,
-                                        audioLevel = 0.04f,
-                                        statusText = if (current.isMuted) {
-                                            "Microphone muted"
-                                        } else {
-                                            "Listening — speak naturally"
+                                if (pendingAutoCloseAfterWatchCreated) {
+                                    delay(300)
+                                    withContext(Dispatchers.Main.immediate) {
+                                        if (sessionActive.get() && pendingAutoCloseAfterWatchCreated) {
+                                            triggerAutoCloseAfterWatchCreated()
                                         }
-                                    )
+                                    }
+                                } else {
+                                    clearCapturedTurnBuffer()
+                                    _state.update { current ->
+                                        val nextPhase = if (current.isMuted) VoicePhase.MUTED else VoicePhase.LISTENING
+                                        current.copy(
+                                            phase = nextPhase,
+                                            audioLevel = 0.04f,
+                                            statusText = if (current.isMuted) {
+                                                "Microphone muted"
+                                            } else {
+                                                "Listening — speak naturally"
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1139,7 +1284,9 @@ class ScoutVoiceSessionManager(
     ) = withContext(Dispatchers.Main.immediate) {
         if (!sessionActive.get()) return@withContext
 
-        val modelLabel = settingsStore.getSnapshot().preferredModel
+        val settingsSnap = settingsStore.getSnapshot()
+        val modelLabel = settingsSnap.preferredModel
+        val langOpt = VoiceLanguageOption.fromCode(settingsSnap.voiceLanguageCode)
         ensureTtsInitialized()
 
         val recognizerAvailable = SpeechRecognizer.isRecognitionAvailable(appContext)
@@ -1148,6 +1295,7 @@ class ScoutVoiceSessionManager(
                 it.copy(
                     engineMode = VoiceEngineMode.NATIVE_SPEECH_FALLBACK,
                     activeModelLabel = modelLabel,
+                    selectedLanguageCode = langOpt.code,
                     phase = VoicePhase.ERROR,
                     statusText = "Voice recognition service is unavailable on this device."
                 )
@@ -1159,6 +1307,7 @@ class ScoutVoiceSessionManager(
             it.copy(
                 engineMode = VoiceEngineMode.NATIVE_SPEECH_FALLBACK,
                 activeModelLabel = modelLabel,
+                selectedLanguageCode = langOpt.code,
                 phase = when {
                     !autoStartListening -> VoicePhase.THINKING
                     it.isMuted -> VoicePhase.MUTED
@@ -1166,8 +1315,8 @@ class ScoutVoiceSessionManager(
                 },
                 statusText = when {
                     !autoStartListening -> "Scout is processing what you just said..."
-                    fallbackNote != null -> "Scout Voice active ($modelLabel) — speak naturally"
-                    else -> "Scout Voice active ($modelLabel) — speak naturally"
+                    fallbackNote != null -> "Scout Voice (${langOpt.label}) — speak naturally"
+                    else -> "Scout Voice (${langOpt.label}) — speak naturally"
                 }
             )
         }
@@ -1295,12 +1444,17 @@ class ScoutVoiceSessionManager(
 
     private fun stopSyntheticSpeakingPulseAndResumeListening() {
         ttsPulseJob?.cancel()
+        ttsSafetyAutoCloseJob?.cancel()
         scope.launch(Dispatchers.Main.immediate) {
             if (!sessionActive.get() || _state.value.engineMode != VoiceEngineMode.NATIVE_SPEECH_FALLBACK) {
                 return@launch
             }
-            delay(220)
+            delay(260)
             if (!sessionActive.get()) return@launch
+            if (pendingAutoCloseAfterWatchCreated) {
+                triggerAutoCloseAfterWatchCreated()
+                return@launch
+            }
             if (_state.value.isMuted) {
                 _state.update {
                     it.copy(
@@ -1446,11 +1600,16 @@ class ScoutVoiceSessionManager(
         if (!sessionActive.get() || _state.value.isMuted) return
         ensureSpeechRecognizerInitialized()
         lastNativePartialSpeech = ""
+        val langOpt = VoiceLanguageOption.fromCode(_state.value.selectedLanguageCode)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
+            if (langOpt.bcp47Tag != null) {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, langOpt.bcp47Tag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langOpt.bcp47Tag)
+            }
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
@@ -1460,7 +1619,7 @@ class ScoutVoiceSessionManager(
             it.copy(
                 phase = VoicePhase.LISTENING,
                 liveUserCaption = "",
-                statusText = "Listening..."
+                statusText = "Listening (${langOpt.shortBadge})..."
             )
         }
         runCatching { speechRecognizer?.startListening(intent) }
@@ -1530,13 +1689,27 @@ class ScoutVoiceSessionManager(
             stopSyntheticSpeakingPulseAndResumeListening()
             return
         }
+        if (pendingAutoCloseAfterWatchCreated) {
+            ttsSafetyAutoCloseJob?.cancel()
+            ttsSafetyAutoCloseJob = scope.launch(Dispatchers.Main.immediate) {
+                delay(7_500L)
+                if (sessionActive.get() && pendingAutoCloseAfterWatchCreated) {
+                    triggerAutoCloseAfterWatchCreated()
+                }
+            }
+        }
         val tts = textToSpeech
         if (tts == null || !isTtsReady) {
             pendingTtsUtterance = text
             ensureTtsInitialized()
             return
         }
-        val preferredLocale = detectSpeechLocale(text)
+        val langOpt = VoiceLanguageOption.fromCode(_state.value.selectedLanguageCode)
+        val preferredLocale = if (langOpt.bcp47Tag != null) {
+            Locale.forLanguageTag(langOpt.bcp47Tag)
+        } else {
+            detectSpeechLocale(text)
+        }
         val langResult = tts.isLanguageAvailable(preferredLocale)
         if (langResult >= TextToSpeech.LANG_AVAILABLE) {
             tts.language = preferredLocale
@@ -1642,6 +1815,10 @@ class ScoutVoiceSessionManager(
     }
 
     private fun recordActionChip(chip: String, createdWatch: Boolean) {
+        if (createdWatch) {
+            pendingAutoCloseAfterWatchCreated = true
+            latestCreatedWatchChip = chip
+        }
         _state.update { current ->
             val updatedChips = (current.actionChips + chip).takeLast(6)
             current.copy(

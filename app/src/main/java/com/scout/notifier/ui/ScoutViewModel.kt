@@ -20,6 +20,7 @@ import com.scout.notifier.di.AppContainer
 import com.scout.notifier.update.ReleaseUpdateInfo
 import com.scout.notifier.util.ApiKeyExtractor
 import com.scout.notifier.ui.util.UiFormatters
+import com.scout.notifier.voice.VoiceLanguageOption
 import com.scout.notifier.voice.VoiceSessionUiState
 import com.scout.notifier.widget.ScoutWidgetUpdater
 import com.scout.notifier.worker.WorkScheduler
@@ -1167,8 +1168,20 @@ class ScoutViewModel(
             onMissingApiKey = {
                 openApiKeyOnboardingDialog()
                 _snackbarEvents.tryEmit("Connect your Gemini API key first to start Live Voice")
+            },
+            onWatchCreatedAutoClose = { summaryChip ->
+                _homeSection.value = HomeSection.WATCHES
+                ScoutWidgetUpdater.enqueueRefreshAll(appContext)
+                viewModelScope.launch { rssManager.syncGistFeedsBestEffort() }
+                _snackbarEvents.tryEmit(summaryChip)
             }
         )
+    }
+
+    fun setVoiceLanguage(languageCode: String) {
+        val opt = VoiceLanguageOption.fromCode(languageCode)
+        voiceSessionManager.selectVoiceLanguage(opt.code)
+        _snackbarEvents.tryEmit("Voice language: ${opt.label}")
     }
 
     fun stopVoiceConversation() {

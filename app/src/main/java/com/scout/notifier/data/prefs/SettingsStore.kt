@@ -45,8 +45,12 @@ data class AppSettings(
     val rssGistId: String = "",
     val rssGistOwner: String = "",
     val rssGistMasterUrl: String = "",
-    val rssLastSyncedAt: Long = 0L
+    val rssLastSyncedAt: Long = 0L,
+    val voiceLanguageCode: String = DEFAULT_VOICE_LANGUAGE
 ) {
+    companion object {
+        const val DEFAULT_VOICE_LANGUAGE = "auto"
+    }
     fun isWithinQuietHours(now: LocalTime = LocalTime.now()): Boolean {
         if (!quietHoursEnabled) return false
         val start = LocalTime.of(quietStartHour.coerceIn(0, 23), quietStartMinute.coerceIn(0, 59))
@@ -119,7 +123,9 @@ class SettingsStore(private val context: Context) {
             rssGistId = prefs[KEY_RSS_GIST_ID].orEmpty(),
             rssGistOwner = prefs[KEY_RSS_GIST_OWNER].orEmpty(),
             rssGistMasterUrl = prefs[KEY_RSS_GIST_MASTER_URL].orEmpty(),
-            rssLastSyncedAt = prefs[KEY_RSS_LAST_SYNCED_AT] ?: 0L
+            rssLastSyncedAt = prefs[KEY_RSS_LAST_SYNCED_AT] ?: 0L,
+            voiceLanguageCode = prefs[KEY_VOICE_LANGUAGE]?.trim()?.ifEmpty { AppSettings.DEFAULT_VOICE_LANGUAGE }
+                ?: AppSettings.DEFAULT_VOICE_LANGUAGE
         )
     }
 
@@ -166,6 +172,13 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setGlobalPause(paused: Boolean) {
         context.scoutDataStore.edit { it[KEY_GLOBAL_PAUSE] = paused }
+    }
+
+    suspend fun setVoiceLanguage(languageCode: String) {
+        val cleaned = languageCode.trim().ifEmpty { AppSettings.DEFAULT_VOICE_LANGUAGE }
+        context.scoutDataStore.edit { prefs ->
+            prefs[KEY_VOICE_LANGUAGE] = cleaned
+        }
     }
 
     suspend fun setQuietHours(
@@ -334,6 +347,7 @@ class SettingsStore(private val context: Context) {
         private val KEY_RSS_GIST_OWNER = stringPreferencesKey("rss_gist_owner")
         private val KEY_RSS_GIST_MASTER_URL = stringPreferencesKey("rss_gist_master_url")
         private val KEY_RSS_LAST_SYNCED_AT = longPreferencesKey("rss_last_synced_at")
+        private val KEY_VOICE_LANGUAGE = stringPreferencesKey("voice_language_code")
 
         @Volatile
         private var INSTANCE: SettingsStore? = null

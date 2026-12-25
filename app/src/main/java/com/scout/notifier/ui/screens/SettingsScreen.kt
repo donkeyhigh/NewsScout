@@ -10,6 +10,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -37,6 +38,9 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
@@ -48,6 +52,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -92,6 +98,7 @@ import com.scout.notifier.ui.AppUpdateUiState
 import com.scout.notifier.ui.ModelManagementState
 import com.scout.notifier.ui.RssSyncUiState
 import com.scout.notifier.ui.ScoutViewModel
+import com.scout.notifier.voice.VoiceLanguageOption
 import com.scout.notifier.ui.components.ApiKeySetupContent
 import com.scout.notifier.update.AppUpdateManager
 import com.scout.notifier.ui.theme.ScoutAmber
@@ -250,6 +257,15 @@ fun SettingsScreen(
                     onToggleAutoSelect = viewModel::setAutoSelectModel,
                     onRefreshModels = viewModel::refreshAvailableModels,
                     onSelectAndTestModel = viewModel::selectAndTestModel
+                )
+            }
+
+            // 2.2. Live Voice Assistant Language & Auto-Close Behavior
+            item(key = "voice_assistant_section") {
+                SettingsSectionHeader("LIVE VOICE ASSISTANT")
+                VoiceAssistantSettingsCard(
+                    selectedLanguageCode = settings.voiceLanguageCode,
+                    onSelectLanguage = viewModel::setVoiceLanguage
                 )
             }
 
@@ -1287,6 +1303,118 @@ private fun checkNotificationPermission(context: android.content.Context): Boole
         ) == PackageManager.PERMISSION_GRANTED
     } else {
         NotificationManagerCompat.from(context).areNotificationsEnabled()
+    }
+}
+
+@Composable
+private fun VoiceAssistantSettingsCard(
+    selectedLanguageCode: String,
+    onSelectLanguage: (String) -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val selectedOption = remember(selectedLanguageCode) {
+        VoiceLanguageOption.fromCode(selectedLanguageCode)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = ScoutSurface,
+        border = BorderStroke(1.dp, ScoutBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = ScoutCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "Spoken Voice Language",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = ScoutTextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Used for speech recognition and spoken replies. Voice closes automatically once a new watch is added.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ScoutTextSecondary
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Box {
+                    Surface(
+                        onClick = { menuExpanded = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = ScoutSurfaceElevated,
+                        border = BorderStroke(1.dp, ScoutBorderActive)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Language,
+                                contentDescription = null,
+                                tint = ScoutCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = selectedOption.shortBadge,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ScoutTextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = ScoutTextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                        modifier = Modifier.background(ScoutSurfaceElevated)
+                    ) {
+                        VoiceLanguageOption.entries.forEach { option ->
+                            val isSelected = option.code == selectedOption.code
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = option.label,
+                                        color = if (isSelected) ScoutCyanBright else ScoutTextPrimary,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSelectLanguage(option.code)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

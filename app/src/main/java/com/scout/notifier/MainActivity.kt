@@ -237,6 +237,7 @@ class MainActivity : ComponentActivity() {
                             state = voiceState,
                             onOrbTapped = scoutViewModel::onVoiceOrbTapped,
                             onToggleMute = scoutViewModel::toggleVoiceMute,
+                            onSelectLanguage = scoutViewModel::setVoiceLanguage,
                             onSaveTranscriptAsWatch = scoutViewModel::saveWatchFromVoiceTranscript,
                             onEndSession = scoutViewModel::stopVoiceConversation
                         )
