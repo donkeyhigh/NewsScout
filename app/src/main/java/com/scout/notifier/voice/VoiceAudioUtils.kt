@@ -164,7 +164,7 @@ enum class VoiceLanguageOption(
     val englishLanguageName: String,
     val bcp47Tag: String?
 ) {
-    AUTO("auto", "Auto", "Auto-detect language", "the exact language the user speaks", null),
+    AUTO("auto", "Auto", "Auto-detect (Multilingual)", "the exact language the user speaks", null),
     NORWEGIAN("nb-NO", "NO", "Norwegian (Norsk)", "Norwegian (Bokmål)", "nb-NO"),
     ENGLISH_US("en-US", "EN", "English (US)", "English", "en-US"),
     ENGLISH_GB("en-GB", "UK", "English (UK)", "English (UK)", "en-GB"),
@@ -173,6 +173,16 @@ enum class VoiceLanguageOption(
     GERMAN("de-DE", "DE", "German (Deutsch)", "German", "de-DE"),
     SPANISH("es-ES", "ES", "Spanish (Español)", "Spanish", "es-ES"),
     FRENCH("fr-FR", "FR", "French (Français)", "French", "fr-FR");
+
+    val isStrictLock: Boolean
+        get() = bcp47Tag != null
+
+    val modeSubtitle: String
+        get() = if (isStrictLock) {
+            "Strict language lock ($code)"
+        } else {
+            "Multilingual Gemini Live"
+        }
 
     companion object {
         fun fromCode(code: String?): VoiceLanguageOption {

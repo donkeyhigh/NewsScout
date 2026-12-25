@@ -408,10 +408,17 @@ class ScoutVoiceToolExecutor(
 
         fun buildLiveVoiceSystemPrompt(voiceLanguageCode: String): String {
             val langOption = VoiceLanguageOption.fromCode(voiceLanguageCode)
-            val languageDirective = if (langOption == VoiceLanguageOption.AUTO) {
-                "- Always reply in the EXACT same language the user speaks to you (e.g., natural conversational Norwegian if they speak Norwegian, or English if they speak English)."
-            } else {
-                "- USER SELECTED SPOKEN LANGUAGE: ${langOption.englishLanguageName} (${langOption.code}). Always interpret the user's speech as ${langOption.englishLanguageName} and ALWAYS speak your reply in natural ${langOption.englishLanguageName}."
+            val languageDirective = when (langOption) {
+                VoiceLanguageOption.AUTO ->
+                    "- AUTO LANGUAGE DETECTION: Always reply in the EXACT same language the user speaks to you. Distinguish Scandinavian languages carefully: if the user speaks Norwegian (e.g. 'varsle meg', 'når', 'ikke', 'jeg', 'nye', 'søk'), reply strictly in Norwegian Bokmål (nb-NO) — do NOT reply in Swedish."
+                VoiceLanguageOption.NORWEGIAN ->
+                    "- STRICT LANGUAGE LOCK: Norwegian Bokmål (nb-NO) ONLY. Interpret ALL user speech strictly as Norwegian (even if a word sounds similar to Swedish or Danish) and ALWAYS speak your reply 100% in natural Norwegian Bokmål (nb-NO). NEVER reply in Swedish (sv-SE) or Danish (da-DK), and NEVER use Swedish words or spelling (such as 'jag', 'inte', 'bevaka', 'skapa', 'hittade', 'uppdateringar', 'några')."
+                VoiceLanguageOption.SWEDISH ->
+                    "- STRICT LANGUAGE LOCK: Swedish (sv-SE) ONLY. Interpret ALL user speech strictly as Swedish and ALWAYS speak your reply 100% in natural Swedish (sv-SE). Never mix in Norwegian or Danish words."
+                VoiceLanguageOption.DANISH ->
+                    "- STRICT LANGUAGE LOCK: Danish (da-DK) ONLY. Interpret ALL user speech strictly as Danish and ALWAYS speak your reply 100% in natural Danish (da-DK). Never mix in Swedish or Norwegian words."
+                else ->
+                    "- STRICT LANGUAGE LOCK: ${langOption.englishLanguageName} (${langOption.code}) ONLY. Interpret ALL user speech strictly as ${langOption.englishLanguageName} and ALWAYS speak your reply 100% in natural ${langOption.englishLanguageName}."
             }
 
             return """

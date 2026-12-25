@@ -492,10 +492,13 @@ class GeminiClient(
         val targetModel = settings.preferredModel
         val langOption = VoiceLanguageOption.fromCode(settings.voiceLanguageCode)
         val systemPrompt = ScoutVoiceToolExecutor.buildLiveVoiceSystemPrompt(langOption.code)
-        val languageHint = if (langOption == VoiceLanguageOption.AUTO) {
-            "Listen to the user's spoken audio message above and answer naturally in the exact same language the user spoke."
-        } else {
-            "Listen to the user's spoken audio message above in ${langOption.englishLanguageName} (${langOption.code}) and answer naturally in ${langOption.englishLanguageName}."
+        val languageHint = when (langOption) {
+            VoiceLanguageOption.AUTO ->
+                "Listen to the user's spoken audio message above and answer naturally in the exact same language the user spoke (if Norwegian, reply strictly in Norwegian Bokmål nb-NO and never in Swedish)."
+            VoiceLanguageOption.NORWEGIAN ->
+                "The user is speaking Norwegian Bokmål (nb-NO), NOT Swedish or Danish. Understand the audio strictly as Norwegian Bokmål and answer 100% in natural Norwegian Bokmål (nb-NO) — never reply in Swedish."
+            else ->
+                "The user is speaking ${langOption.englishLanguageName} (${langOption.code}). Understand the audio strictly as ${langOption.englishLanguageName} and answer 100% in natural ${langOption.englishLanguageName}."
         }
         val base64Wav = Base64.getEncoder().encodeToString(wavBytes)
 

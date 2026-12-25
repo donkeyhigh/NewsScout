@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
@@ -1325,92 +1327,143 @@ private fun VoiceAssistantSettingsCard(
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.GraphicEq,
-                        contentDescription = null,
-                        tint = ScoutCyan,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
+                Icon(
+                    imageVector = Icons.Rounded.GraphicEq,
+                    contentDescription = null,
+                    tint = ScoutCyan,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "Spoken Voice Language",
                             style = MaterialTheme.typography.titleSmall,
                             color = ScoutTextPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
-                        Text(
-                            text = "Used for speech recognition and spoken replies. Voice closes automatically once a new watch is added.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ScoutTextSecondary
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (selectedOption.isStrictLock) {
+                                ScoutGreenContainer
+                            } else {
+                                ScoutCyanContainer
+                            }
+                        ) {
+                            Text(
+                                text = if (selectedOption.isStrictLock) "LOCKED" else "AUTO",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selectedOption.isStrictLock) ScoutGreen else ScoutCyanBright,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (selectedOption.isStrictLock) {
+                            "Strictly locked to ${selectedOption.label} so speech is never confused with neighboring languages (e.g. Swedish). Switch to Auto-detect or another language anytime below."
+                        } else {
+                            "Multilingual auto-detect via Gemini Live. Choose a specific language below to strictly lock speech recognition and spoken replies."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ScoutTextSecondary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    onClick = { menuExpanded = true },
+                    shape = RoundedCornerShape(12.dp),
+                    color = ScoutSurfaceElevated,
+                    border = BorderStroke(1.dp, ScoutBorderActive),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = if (selectedOption.isStrictLock) {
+                                    Icons.Rounded.Lock
+                                } else {
+                                    Icons.Rounded.Language
+                                },
+                                contentDescription = null,
+                                tint = ScoutCyan,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = selectedOption.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = ScoutTextPrimary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = selectedOption.modeSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ScoutTextSecondary
+                                )
+                            }
+                        }
+
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Change voice language",
+                            tint = ScoutCyanBright,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.width(10.dp))
-
-                Box {
-                    Surface(
-                        onClick = { menuExpanded = true },
-                        shape = RoundedCornerShape(12.dp),
-                        color = ScoutSurfaceElevated,
-                        border = BorderStroke(1.dp, ScoutBorderActive)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Language,
-                                contentDescription = null,
-                                tint = ScoutCyan,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = selectedOption.shortBadge,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = ScoutTextPrimary,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = ScoutTextSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false },
-                        modifier = Modifier.background(ScoutSurfaceElevated)
-                    ) {
-                        VoiceLanguageOption.entries.forEach { option ->
-                            val isSelected = option.code == selectedOption.code
-                            DropdownMenuItem(
-                                text = {
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    modifier = Modifier.background(ScoutSurfaceElevated)
+                ) {
+                    VoiceLanguageOption.entries.forEach { option ->
+                        val isSelected = option.code == selectedOption.code
+                        DropdownMenuItem(
+                            text = {
+                                Column {
                                     Text(
                                         text = option.label,
                                         color = if (isSelected) ScoutCyanBright else ScoutTextPrimary,
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                                     )
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    onSelectLanguage(option.code)
+                                    Text(
+                                        text = option.modeSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ScoutTextSecondary
+                                    )
                                 }
-                            )
-                        }
+                            },
+                            trailingIcon = if (isSelected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = ScoutCyan,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            } else null,
+                            onClick = {
+                                menuExpanded = false
+                                onSelectLanguage(option.code)
+                            }
+                        )
                     }
                 }
             }

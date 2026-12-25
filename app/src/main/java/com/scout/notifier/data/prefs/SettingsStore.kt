@@ -49,7 +49,7 @@ data class AppSettings(
     val voiceLanguageCode: String = DEFAULT_VOICE_LANGUAGE
 ) {
     companion object {
-        const val DEFAULT_VOICE_LANGUAGE = "auto"
+        const val DEFAULT_VOICE_LANGUAGE = "nb-NO"
     }
     fun isWithinQuietHours(now: LocalTime = LocalTime.now()): Boolean {
         if (!quietHoursEnabled) return false

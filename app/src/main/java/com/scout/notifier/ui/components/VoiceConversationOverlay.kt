@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material3.Button
@@ -202,17 +203,27 @@ fun VoiceConversationOverlay(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Language,
+                                    imageVector = if (selectedLanguage.isStrictLock) {
+                                        Icons.Rounded.Lock
+                                    } else {
+                                        Icons.Rounded.Language
+                                    },
                                     contentDescription = "Voice language",
                                     tint = ScoutCyan,
-                                    modifier = Modifier.size(15.dp)
+                                    modifier = Modifier.size(14.dp)
                                 )
                                 Spacer(modifier = Modifier.width(5.dp))
                                 Text(
-                                    text = selectedLanguage.shortBadge,
+                                    text = if (selectedLanguage.isStrictLock) {
+                                        "${selectedLanguage.shortBadge} • Locked"
+                                    } else {
+                                        selectedLanguage.shortBadge
+                                    },
                                     style = MaterialTheme.typography.labelLarge,
                                     color = ScoutTextPrimary,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.width(2.dp))
                                 Icon(
@@ -233,11 +244,18 @@ fun VoiceConversationOverlay(
                                 val isSelected = option.code == selectedLanguage.code
                                 DropdownMenuItem(
                                     text = {
-                                        Text(
-                                            text = option.label,
-                                            color = if (isSelected) ScoutCyanBright else ScoutTextPrimary,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                        )
+                                        Column {
+                                            Text(
+                                                text = option.label,
+                                                color = if (isSelected) ScoutCyanBright else ScoutTextPrimary,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                            Text(
+                                                text = option.modeSubtitle,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = ScoutTextSecondary
+                                            )
+                                        }
                                     },
                                     trailingIcon = if (isSelected) {
                                         {

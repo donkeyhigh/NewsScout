@@ -246,17 +246,33 @@ class ScoutVoiceSessionManager(
 
         connectJob = scope.launch {
             val langCode = settingsStore.getSnapshot().voiceLanguageCode
+            val langOpt = VoiceLanguageOption.fromCode(langCode)
+            val preferStrictNativeLock = shouldUseStrictLockedSpeechEngine(langOpt) &&
+                SpeechRecognizer.isRecognitionAvailable(appContext)
+
             _state.value = VoiceSessionUiState(
                 isOverlayVisible = true,
-                engineMode = VoiceEngineMode.GEMINI_LIVE_WS,
-                selectedLanguageCode = langCode,
+                engineMode = if (preferStrictNativeLock) {
+                    VoiceEngineMode.NATIVE_SPEECH_FALLBACK
+                } else {
+                    VoiceEngineMode.GEMINI_LIVE_WS
+                },
+                selectedLanguageCode = langOpt.code,
                 phase = VoicePhase.CONNECTING,
-                statusText = "Connecting to Scout Live..."
+                statusText = if (preferStrictNativeLock) {
+                    "Locking voice language to ${langOpt.label}..."
+                } else {
+                    "Connecting to Scout Live..."
+                }
             )
 
-            val connectedLive = tryStartGeminiLiveWebSocket(apiKey, langCode)
-            if (!connectedLive && sessionActive.get()) {
+            if (preferStrictNativeLock) {
                 startNativeSpeechFallbackSession()
+            } else {
+                val connectedLive = tryStartGeminiLiveWebSocket(apiKey, langOpt.code)
+                if (!connectedLive && sessionActive.get()) {
+                    startNativeSpeechFallbackSession()
+                }
             }
         }
     }
@@ -292,13 +308,22 @@ class ScoutVoiceSessionManager(
             playbackJob?.cancelAndJoin()
             pcmPlaybackChannel?.close()
             pcmPlaybackChannel = null
+            restoreAudioMode()
             tearDownNativeSpeechAndTts()
             clearCapturedTurnBuffer()
             synchronized(userCaptionAccumulator) { userCaptionAccumulator.clear() }
             synchronized(modelCaptionAccumulator) { modelCaptionAccumulator.clear() }
 
+            val preferStrictNativeLock = shouldUseStrictLockedSpeechEngine(option) &&
+                SpeechRecognizer.isRecognitionAvailable(appContext)
+
             _state.update {
                 it.copy(
+                    engineMode = if (preferStrictNativeLock) {
+                        VoiceEngineMode.NATIVE_SPEECH_FALLBACK
+                    } else {
+                        VoiceEngineMode.GEMINI_LIVE_WS
+                    },
                     selectedLanguageCode = option.code,
                     phase = VoicePhase.CONNECTING,
                     liveUserCaption = "",
@@ -313,9 +338,13 @@ class ScoutVoiceSessionManager(
             }
 
             connectJob = scope.launch {
-                val connectedLive = tryStartGeminiLiveWebSocket(apiKey, option.code)
-                if (!connectedLive && sessionActive.get()) {
+                if (preferStrictNativeLock) {
                     startNativeSpeechFallbackSession()
+                } else {
+                    val connectedLive = tryStartGeminiLiveWebSocket(apiKey, option.code)
+                    if (!connectedLive && sessionActive.get()) {
+                        startNativeSpeechFallbackSession()
+                    }
                 }
             }
         }
@@ -1315,6 +1344,7 @@ class ScoutVoiceSessionManager(
                 },
                 statusText = when {
                     !autoStartListening -> "Scout is processing what you just said..."
+                    langOpt.isStrictLock -> "Locked to ${langOpt.label} — speak naturally"
                     fallbackNote != null -> "Scout Voice (${langOpt.label}) — speak naturally"
                     else -> "Scout Voice (${langOpt.label}) — speak naturally"
                 }
@@ -1483,10 +1513,15 @@ class ScoutVoiceSessionManager(
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 if (!sessionActive.get() || _state.value.isMuted) return
+                val activeLang = VoiceLanguageOption.fromCode(_state.value.selectedLanguageCode)
                 _state.update {
                     it.copy(
                         phase = VoicePhase.LISTENING,
-                        statusText = "Listening... speak naturally"
+                        statusText = if (activeLang.isStrictLock) {
+                            "Locked to ${activeLang.label} — speak naturally"
+                        } else {
+                            "Listening (Auto-detect)... speak naturally"
+                        }
                     )
                 }
             }
@@ -1609,6 +1644,7 @@ class ScoutVoiceSessionManager(
             if (langOpt.bcp47Tag != null) {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, langOpt.bcp47Tag)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langOpt.bcp47Tag)
+                putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
             }
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
@@ -1619,7 +1655,11 @@ class ScoutVoiceSessionManager(
             it.copy(
                 phase = VoicePhase.LISTENING,
                 liveUserCaption = "",
-                statusText = "Listening (${langOpt.shortBadge})..."
+                statusText = if (langOpt.isStrictLock) {
+                    "Locked to ${langOpt.label} — listening..."
+                } else {
+                    "Listening (${langOpt.shortBadge})..."
+                }
             )
         }
         runCatching { speechRecognizer?.startListening(intent) }
@@ -1705,15 +1745,12 @@ class ScoutVoiceSessionManager(
             return
         }
         val langOpt = VoiceLanguageOption.fromCode(_state.value.selectedLanguageCode)
-        val preferredLocale = if (langOpt.bcp47Tag != null) {
-            Locale.forLanguageTag(langOpt.bcp47Tag)
-        } else {
-            detectSpeechLocale(text)
-        }
-        val langResult = tts.isLanguageAvailable(preferredLocale)
-        if (langResult >= TextToSpeech.LANG_AVAILABLE) {
-            tts.language = preferredLocale
-        }
+        val candidates = candidateTtsLocalesFor(langOpt, text)
+        val bestSupportedLocale = candidates.firstOrNull { candidate ->
+            runCatching { tts.isLanguageAvailable(candidate) >= TextToSpeech.LANG_AVAILABLE }
+                .getOrDefault(false)
+        } ?: candidates.first()
+        runCatching { tts.language = bestSupportedLocale }
         val speakCode = tts.speak(
             text,
             TextToSpeech.QUEUE_FLUSH,
@@ -1844,6 +1881,39 @@ class ScoutVoiceSessionManager(
 
         internal fun stripControlTokens(raw: String): String {
             return raw.replace(CONTROL_TOKEN_REGEX, "")
+        }
+
+        fun shouldUseStrictLockedSpeechEngine(option: VoiceLanguageOption): Boolean {
+            return option.isStrictLock
+        }
+
+        fun candidateTtsLocalesFor(
+            option: VoiceLanguageOption,
+            fallbackText: String = ""
+        ): List<Locale> {
+            if (option == VoiceLanguageOption.NORWEGIAN) {
+                return listOf(
+                    Locale.forLanguageTag("nb-NO"),
+                    Locale.forLanguageTag("no-NO"),
+                    Locale.forLanguageTag("nb"),
+                    Locale.forLanguageTag("no")
+                )
+            }
+            val tag = option.bcp47Tag
+            if (tag != null) {
+                val primary = Locale.forLanguageTag(tag)
+                return listOf(primary, Locale(primary.language)).distinct()
+            }
+            val detected = detectSpeechLocale(fallbackText)
+            return if (detected.language in setOf("nb", "nn", "no")) {
+                listOf(
+                    Locale.forLanguageTag("nb-NO"),
+                    Locale.forLanguageTag("no-NO"),
+                    Locale.forLanguageTag("nb")
+                )
+            } else {
+                listOf(detected, Locale.US).distinct()
+            }
         }
 
         fun detectSpeechLocale(text: String): Locale {

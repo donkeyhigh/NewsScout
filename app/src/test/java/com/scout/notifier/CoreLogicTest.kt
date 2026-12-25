@@ -433,11 +433,31 @@ class CoreLogicTest {
         assertTrue(setupJson.contains("\"realtimeInputConfig\""))
         assertTrue(setupJson.contains("\"END_SENSITIVITY_HIGH\""))
         assertTrue(setupJson.contains("\"languageCode\":\"nb-NO\""))
-        assertTrue(setupJson.contains("Norwegian (Bokmål)"))
+        assertTrue(setupJson.contains("Norwegian Bokmål (nb-NO)"))
 
+        assertEquals("nb-NO", AppSettings.DEFAULT_VOICE_LANGUAGE)
+        assertEquals(VoiceLanguageOption.NORWEGIAN, VoiceLanguageOption.fromCode(AppSettings().voiceLanguageCode))
         assertEquals(VoiceLanguageOption.NORWEGIAN, VoiceLanguageOption.fromCode("nb-no"))
         assertEquals(VoiceLanguageOption.ENGLISH_US, VoiceLanguageOption.fromCode("en-US"))
+        assertEquals(VoiceLanguageOption.SWEDISH, VoiceLanguageOption.fromCode("sv-SE"))
+        assertEquals(VoiceLanguageOption.AUTO, VoiceLanguageOption.fromCode("auto"))
         assertEquals(VoiceLanguageOption.AUTO, VoiceLanguageOption.fromCode("unknown"))
+
+        assertTrue(ScoutVoiceSessionManager.shouldUseStrictLockedSpeechEngine(VoiceLanguageOption.NORWEGIAN))
+        assertTrue(ScoutVoiceSessionManager.shouldUseStrictLockedSpeechEngine(VoiceLanguageOption.ENGLISH_US))
+        assertFalse(ScoutVoiceSessionManager.shouldUseStrictLockedSpeechEngine(VoiceLanguageOption.AUTO))
+
+        val noTtsCandidates = ScoutVoiceSessionManager.candidateTtsLocalesFor(VoiceLanguageOption.NORWEGIAN)
+            .map { it.toLanguageTag() }
+        assertTrue(noTtsCandidates.contains("nb-NO"))
+        assertTrue(noTtsCandidates.contains("no-NO"))
+
+        val strictNoPrompt = ScoutVoiceToolExecutor.buildLiveVoiceSystemPrompt("nb-NO")
+        assertTrue(strictNoPrompt.contains("STRICT LANGUAGE LOCK: Norwegian Bokmål (nb-NO) ONLY"))
+        assertTrue(strictNoPrompt.contains("NEVER reply in Swedish"))
+
+        val autoPrompt = ScoutVoiceToolExecutor.buildLiveVoiceSystemPrompt("auto")
+        assertTrue(autoPrompt.contains("AUTO LANGUAGE DETECTION"))
 
         val rawPcm = ByteArray(640) { (it % 127).toByte() }
         val wav = PcmWavEncoder.encodePcm16MonoToWav(rawPcm, sampleRate = 16_000)
