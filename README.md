@@ -11,3 +11,18 @@ Scout is a native Android app (Kotlin + Jetpack Compose + Material 3 Dark) that 
 ## Installing & Updating
 1. Download the latest `.apk` from [**Releases**](https://github.com/donkeyhigh/NewsScout/releases/latest) and install it once on your Android device (Android 8.0+).
 2. Future releases appear automatically inside Scout (**Home** banner or **Settings → App Updates**) for one-tap in-place installation.
+
+## Building from Source
+Requires JDK 21 and Android SDK 35. In PowerShell, from the project folder:
+
+```powershell
+$env:JAVA_HOME = "<path to JDK 21>"
+$env:ANDROID_HOME = "<path to Android SDK>"
+.\gradlew.bat testDebugUnitTest assembleRelease
+```
+
+The signed APK ends up in `app\build\outputs\apk\release\app-release.apk`.
+
+Every build, including debug and tests, needs a signing keystore in the project root: `scout-signing.jks`, plus `keystore.properties` with `storePassword`, `keyAlias` and `keyPassword` (or the environment variables `SCOUT_KEYSTORE_PASSWORD`, `SCOUT_KEY_ALIAS` and `SCOUT_KEY_PASSWORD`). Both files are gitignored. An APK signed with another keystore cannot update an installed official release.
+
+See [INDEX.md](INDEX.md) for a map of the project.
